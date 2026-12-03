@@ -215,7 +215,7 @@ export function resolveDiagnosticProfile(
 function builtInProfiles(): Record<string, DiagnosticProfileConfig> {
   return {
     tsc: { command: ["npx", "--no-install", "tsc", "--noEmit", "--pretty", "false"], parser: "tsc" },
-    ruff: { command: ["ruff", "check", "--output-format", "concise"], parser: "ruff" },
+    ruff: { command: ["ruff", "check", "--no-cache", "--output-format", "concise"], parser: "ruff" },
     pytest: { command: ["pytest", "-q", "--tb=short", "--no-header"], parser: "pytest" },
     eslint: { command: ["npx", "--no-install", "eslint", "--format", "unix"], parser: "eslint" },
   };

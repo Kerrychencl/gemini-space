@@ -21,6 +21,17 @@ RUN curl -fsSL https://raw.githubusercontent.com/rtk-ai/rtk/refs/heads/master/in
       ln -s /root/.local/bin/rtk /usr/local/bin/rtk; \
     fi
 
+# Install lightweight ruff binary for Python diagnostics (accessible to UID 1001)
+RUN arch="$(uname -m)" && \
+    case "$arch" in \
+      x86_64) target="x86_64-unknown-linux-gnu" ;; \
+      aarch64|arm64) target="aarch64-unknown-linux-gnu" ;; \
+      *) echo "Unsupported arch: $arch" >&2; exit 1 ;; \
+    esac && \
+    curl -fsSL "https://github.com/astral-sh/ruff/releases/latest/download/ruff-${target}.tar.gz" \
+      | tar -xz --strip-components=1 -C /usr/local/bin "ruff-${target}/ruff" && \
+    chmod 0755 /usr/local/bin/ruff
+
 WORKDIR /app
 
 # Copy dependency manifests first to leverage Docker layer caching
