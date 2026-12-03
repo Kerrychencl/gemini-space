@@ -8,6 +8,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     curl \
     ca-certificates \
     procps \
+    poppler-utils \
     tini \
   && rm -rf /var/lib/apt/lists/*
 

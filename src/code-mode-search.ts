@@ -201,19 +201,20 @@ export function executeCodeModeGlob(
   args: Record<string, unknown>,
   policy: PathGuardPolicy,
 ): { files: string[]; truncated: boolean; timedOut: boolean } {
-  const pattern = typeof args.pattern === "string" && args.pattern.trim() ? args.pattern.trim() : "**/*";
+  const rawPattern = args.Pattern ?? args.pattern;
+  const pattern = typeof rawPattern === "string" && rawPattern.trim() ? rawPattern.trim() : "**/*";
   if (pattern.length > MAX_GREP_PATTERN_LEN) {
     throw new Error(`glob pattern exceeds max length (${MAX_GREP_PATTERN_LEN})`);
   }
-  const root = resolveSearchRoot(args.path, policy);
-  const maxResults = Math.max(1, Math.min(1_000, Number(args.maxResults) || 200));
+  const root = resolveSearchRoot(args.Path ?? args.path, policy);
+  const maxResults = Math.max(1, Math.min(1_000, Number(args.MaxResults ?? args.maxResults) || 200));
   const matcher = compileGlobRegex(pattern);
   const files: string[] = [];
 
   const { truncated, timedOut } = walkPrunedTree({
     root,
     policy,
-    respectGitignore: args.respectGitignore !== false,
+    respectGitignore: (args.RespectGitignore ?? args.respectGitignore) !== false,
     deadlineMs: Date.now() + DEFAULT_TIME_BUDGET_MS,
     onEntry: ({ fullPath, relPosix, isDir }) => {
       if (isDir) return true;
@@ -250,19 +251,21 @@ export function executeCodeModeGrep(
   args: Record<string, unknown>,
   policy: PathGuardPolicy,
 ): { matches: GrepMatch[]; truncated: boolean; timedOut: boolean } {
-  const rawPattern = typeof args.pattern === "string" ? args.pattern : "";
+  const rawPatternArg = args.Pattern ?? args.pattern;
+  const rawPattern = typeof rawPatternArg === "string" ? rawPatternArg : "";
   if (!rawPattern) {
     throw new Error("grep requires a non-empty `pattern` string");
   }
-  const isRegex = args.regex !== false;
-  const caseSensitive = args.caseSensitive === true;
+  const isRegex = (args.Regex ?? args.regex) !== false;
+  const caseSensitive = (args.CaseSensitive ?? args.caseSensitive) === true;
   const searchRe = buildSafeSearchRegex(rawPattern, isRegex, caseSensitive);
 
-  const root = resolveSearchRoot(args.path, policy);
-  const globFilter = typeof args.glob === "string" && args.glob.trim()
-    ? compileGlobRegex(args.glob.trim())
+  const root = resolveSearchRoot(args.Path ?? args.path, policy);
+  const rawGlob = args.Glob ?? args.glob;
+  const globFilter = typeof rawGlob === "string" && rawGlob.trim()
+    ? compileGlobRegex(rawGlob.trim())
     : null;
-  const maxResults = Math.max(1, Math.min(500, Number(args.maxResults) || 100));
+  const maxResults = Math.max(1, Math.min(500, Number(args.MaxResults ?? args.maxResults) || 100));
   const deadlineMs = Date.now() + DEFAULT_TIME_BUDGET_MS;
 
   const matches: GrepMatch[] = [];
@@ -357,9 +360,9 @@ export function executeCodeModeTree(
   args: Record<string, unknown>,
   policy: PathGuardPolicy,
 ): { root: string; tree: string; entries: number; truncated: boolean; timedOut: boolean } {
-  const root = resolveSearchRoot(args.path, policy);
-  const maxDepth = Math.max(1, Math.min(10, Number(args.maxDepth) || 4));
-  const maxEntries = Math.max(1, Math.min(1_000, Number(args.maxEntries) || 300));
+  const root = resolveSearchRoot(args.Path ?? args.path, policy);
+  const maxDepth = Math.max(1, Math.min(10, Number(args.MaxDepth ?? args.maxDepth) || 4));
+  const maxEntries = Math.max(1, Math.min(1_000, Number(args.MaxEntries ?? args.maxEntries) || 300));
   const lines: string[] = [resolve(root)];
   let entries = 0;
 
@@ -367,7 +370,7 @@ export function executeCodeModeTree(
     root,
     policy,
     maxDepth,
-    respectGitignore: args.respectGitignore !== false,
+    respectGitignore: (args.RespectGitignore ?? args.respectGitignore) !== false,
     deadlineMs: Date.now() + DEFAULT_TIME_BUDGET_MS,
     onEntry: ({ relPosix, isDir, depth }) => {
       entries += 1;

@@ -99,6 +99,16 @@ function sniffMultimodalMime(buf: Buffer, filePath: string): string | null {
   if (buf.length >= 5 && buf.toString("ascii", 0, 5) === "%PDF-") {
     return "application/pdf";
   }
+  // OOXML containers (ZIP local file header PK\x03\x04)
+  if (buf.length >= 4 && buf[0] === 0x50 && buf[1] === 0x4b && buf[2] === 0x03 && buf[3] === 0x04) {
+    const ext = extname(filePath).toLowerCase();
+    if (ext === ".docx") {
+      return "application/vnd.openxmlformats-officedocument.wordprocessingml.document";
+    }
+    if (ext === ".xlsx") {
+      return "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet";
+    }
+  }
   if (
     buf.length >= 12
     && buf.toString("ascii", 0, 4) === "RIFF"

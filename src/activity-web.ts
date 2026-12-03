@@ -917,7 +917,7 @@ function renderDashboardHtml(data: {
 
       const renderUnifiedDiff = (container, diffText) => {
         container.replaceChildren();
-        const lines = String(diffText || "").split("\n");
+        const lines = String(diffText || "").split("\\n");
         for (const line of lines) {
           let cls = "diff-line";
           if (line.startsWith("+++") || line.startsWith("---") || line.startsWith("diff --git")) {

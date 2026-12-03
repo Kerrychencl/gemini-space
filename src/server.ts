@@ -144,7 +144,7 @@ export async function createServer(
       snapshotStore,
       checkpointStore,
       workspace: config.agy.workspace,
-      pathGuardPolicy: bridge.getPathGuardPolicy(),
+      pathGuardPolicy: bridge.getWebPathGuardPolicy(),
       withPathWriteLock: (p, fn) => bridge.withPathWriteLock(p, fn),
       listRunningTasks: () => bridge.listRunningTasks(),
       killRunningTask: (sid, tid) => bridge.killRunningTask(sid, tid),

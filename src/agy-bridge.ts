@@ -208,6 +208,38 @@ export class AgyBridge {
     return this.pathGuardPolicy;
   }
 
+  /**
+   * Builds a combined PathGuardPolicy covering the default workspace and all
+   * configured named workspaces for /web/ Diff and Undo endpoints.
+   */
+  getWebPathGuardPolicy(): PathGuardPolicy | undefined {
+    const profileValues = Object.values(this.workspaces);
+    if (!this.pathGuardPolicy && profileValues.length === 0) {
+      return undefined;
+    }
+    const allowedRoots = new Set<string>(
+      this.pathGuardPolicy?.allowedRoots ?? [this.config.workspace],
+    );
+    const readOnlyAllowedRoots = new Set<string>(
+      this.pathGuardPolicy?.readOnlyAllowedRoots ?? [],
+    );
+    const deniedPaths = new Set<string>(this.pathGuardPolicy?.deniedPaths ?? []);
+
+    for (const profile of profileValues) {
+      allowedRoots.add(profile.path);
+      for (const root of profile.allowedRoots) {
+        allowedRoots.add(root);
+      }
+    }
+
+    return {
+      workspace: this.config.workspace,
+      allowedRoots: [...allowedRoots],
+      ...(readOnlyAllowedRoots.size > 0 ? { readOnlyAllowedRoots: [...readOnlyAllowedRoots] } : {}),
+      ...(deniedPaths.size > 0 ? { deniedPaths: [...deniedPaths] } : {}),
+    };
+  }
+
   getCheckpointStore(): CheckpointStore | undefined {
     return this.checkpointStore;
   }
