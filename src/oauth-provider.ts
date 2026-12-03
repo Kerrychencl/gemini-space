@@ -113,8 +113,19 @@ ${hiddenFields}
 </html>`;
 }
 
+const LEGACY_SCOPE_ALIASES = new Set(["gemini-workspace", "gemini-space"]);
+
+function canonicalizeScope(scope: string): string {
+  return LEGACY_SCOPE_ALIASES.has(scope) ? "devspace" : scope;
+}
+
+export function canonicalizeScopes(scopes: readonly string[]): string[] {
+  return Array.from(new Set(scopes.map(canonicalizeScope)));
+}
+
 function requestedScopesAllowed(requested: string[], supported: string[]): boolean {
-  return requested.every((scope) => supported.includes(scope));
+  const canonicalSupported = canonicalizeScopes(supported);
+  return canonicalizeScopes(requested).every((scope) => canonicalSupported.includes(scope));
 }
 
 export class SingleUserOAuthProvider implements OAuthServerProvider {
@@ -249,9 +260,10 @@ export class SingleUserOAuthProvider implements OAuthServerProvider {
       throw new InvalidGrantError("Invalid resource");
     }
 
-    const requestedScopes = scopes ?? record.scopes;
+    const storedScopes = canonicalizeScopes(record.scopes);
+    const requestedScopes = canonicalizeScopes(scopes ?? storedScopes);
 
-    if (!requestedScopes.every((scope) => record.scopes.includes(scope))) {
+    if (!requestedScopes.every((scope) => storedScopes.includes(scope))) {
       throw new AccessDeniedError("Refresh token cannot grant requested scopes");
     }
 
@@ -273,7 +285,7 @@ export class SingleUserOAuthProvider implements OAuthServerProvider {
     return {
       token,
       clientId: record.clientId,
-      scopes: record.scopes,
+      scopes: canonicalizeScopes(record.scopes),
       expiresAt: record.expiresAt,
       resource: record.resource ? new URL(record.resource) : undefined,
     };

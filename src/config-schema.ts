@@ -9,8 +9,16 @@ export const DEFAULT_AGY_EXPOSED_TOOLS = [
   "read_file",
   "write_file",
   "edit_file",
+  "multi_edit",
+  "explore_workspace",
+  "run_diagnostics",
   "run_command",
   "manage_task",
+  "batch_search",
+  "apply_edits",
+  "read_slices",
+  "quick_outline",
+  "run_checks",
 ] as const;
 
 const serverConfigSchema = z.object({
@@ -25,6 +33,25 @@ const storageConfigSchema = z.object({
   stateDir: z.string().trim().min(1).default("~/.local/share/devspace"),
 }).passthrough().prefault({});
 
+const visionApiConfigSchema = z.object({
+  enabled: z.boolean().default(false),
+  endpoint: z.string().trim().default(""),
+  apiKeyEnv: z.string().trim().default(""),
+  apiKey: z.string().trim().default(""),
+  model: z.string().trim().default(""),
+}).passthrough().prefault({});
+
+const multimodalConfigSchema = z.object({
+  ocrEnabled: z.boolean().default(true),
+  previewTtlSeconds: z.number().int().min(30).max(3_600).default(300),
+  visionApi: visionApiConfigSchema,
+}).passthrough().prefault({});
+
+const workspaceProfileSchema = z.object({
+  path: z.string().trim().min(1),
+  allowedRoots: z.array(z.string().trim().min(1)).default([]),
+}).passthrough();
+
 const agyConfigSchema = z.object({
   bin: z.string().trim().min(1).optional(),
   workspace: z.string().trim().min(1).default("~"),
@@ -36,6 +63,9 @@ const agyConfigSchema = z.object({
   maxTurnsPerSession: z.number().int().min(5).max(1_000).default(80),
   sessionIdleTtlMs: z.number().int().min(60_000).max(24 * 60 * 60_000).default(30 * 60_000),
   exposedTools: z.array(z.string().trim().min(1)).min(1).default([...DEFAULT_AGY_EXPOSED_TOOLS]),
+  workspaces: z.record(z.string().trim().min(1), workspaceProfileSchema).default({}),
+  multimodalMode: z.enum(["text_fallback", "raw"]).default("text_fallback"),
+  multimodal: multimodalConfigSchema,
 }).passthrough().prefault({});
 
 const skillsConfigSchema = z.object({
@@ -45,6 +75,57 @@ const skillsConfigSchema = z.object({
 
 const codeModeConfigSchema = z.object({
   enabled: z.boolean().default(true),
+  allowFetch: z.boolean().default(false),
+  memoryLimitMb: z.number().int().min(32).max(2_048).default(256),
+  timeoutMs: z.number().int().min(5_000).max(600_000).default(300_000),
+}).passthrough().prefault({});
+
+const hitlConfigSchema = z.object({
+  enabled: z.boolean().default(true),
+  approvalTtlSeconds: z.number().int().min(30).max(3_600).default(300),
+  protectedBranches: z.array(z.string().trim().min(1)).default(["main", "master", "production"]),
+  dangerousCommandPatterns: z.array(z.string().trim().min(1)).default([
+    "\\brm\\s+-[a-zA-Z]*r[a-zA-Z]*f[a-zA-Z]*\\b",
+    "\\brm\\s+-[a-zA-Z]*f[a-zA-Z]*r[a-zA-Z]*\\b",
+    "\\bgit\\s+push\\s+.*(--force|-f)\\b",
+    "\\bgit\\s+reset\\s+--hard\\b",
+    "\\b(mkfs|dd|format|diskpart)\\b",
+    "\\bRemove-Item\\b.*-Recurse.*-Force",
+  ]),
+  protectedWritePaths: z.array(z.string().trim().min(1)).default([]),
+}).passthrough().prefault({});
+
+const shellSandboxConfigSchema = z.object({
+  uid: z.number().int().min(1).optional(),
+  gid: z.number().int().min(1).optional(),
+  homeDir: z.string().trim().min(1).optional(),
+  windowsAllowedExecutables: z.array(z.string().trim().min(1)).default([]),
+}).passthrough().prefault({});
+
+const diagnosticProfileSchema = z.object({
+  command: z.array(z.string().trim().min(1)).min(1),
+  parser: z.enum(["tsc", "ruff", "pytest", "eslint", "generic"]).default("generic"),
+  cwd: z.string().trim().min(1).optional(),
+}).passthrough();
+
+const diagnosticsConfigSchema = z.object({
+  enabled: z.boolean().default(true),
+  timeoutMs: z.number().int().min(1_000).max(58_000).default(30_000),
+  maxIssues: z.number().int().min(1).max(200).default(50),
+  profiles: z.record(z.string().trim().min(1), diagnosticProfileSchema).default({}),
+}).passthrough().prefault({});
+
+const securityConfigSchema = z.object({
+  allowedRoots: z.array(z.string().trim().min(1)).default([]),
+  deniedPaths: z.array(z.string().trim().min(1)).default([
+    "~/.ssh",
+    "~/.aws",
+    "~/.devspace/auth.json",
+    "**/.env",
+    "**/.env.*",
+  ]),
+  hitl: hitlConfigSchema,
+  shellSandbox: shellSandboxConfigSchema,
 }).passthrough().prefault({});
 
 const uiConfigSchema = z.object({
@@ -100,6 +181,8 @@ export const devspaceConfigSchema = z.object({
   agy: agyConfigSchema,
   skills: skillsConfigSchema,
   codeMode: codeModeConfigSchema,
+  security: securityConfigSchema,
+  diagnostics: diagnosticsConfigSchema,
   ui: uiConfigSchema,
   activity: activityConfigSchema,
   logging: loggingConfigSchema,

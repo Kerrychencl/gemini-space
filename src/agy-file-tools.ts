@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import {
   closeSync,
   existsSync,
@@ -13,6 +14,14 @@ import {
 import { dirname, extname, isAbsolute, normalize } from "node:path";
 import { fileURLToPath } from "node:url";
 import { AgyToolExecutionError, formatAgyTimestamp } from "./agy-tool-schemas.js";
+import type { MultimodalConfig } from "./config.js";
+import { renderMultimodalTextFallback, type ImagePreviewStore } from "./multimodal.js";
+import {
+  containsRedactedMarker,
+  redactSecrets,
+  resolveSafePath,
+  type PathGuardPolicy,
+} from "./security.js";
 
 export interface InlineMediaItem {
   mimeType: string;
@@ -191,12 +200,104 @@ function sliceRenderedBlob(blob: string, starts: number[], offset: number, slice
   return out;
 }
 
-export function executeReadFile(args: Record<string, unknown>): FileToolExecutionOutput {
+export interface ReadFileOptions {
+  policy?: PathGuardPolicy;
+  multimodalMode?: "text_fallback" | "raw";
+  multimodal?: MultimodalConfig;
+  previewStore?: ImagePreviewStore;
+}
+
+export function computeContentHash(raw: Buffer): string {
+  return createHash("sha256").update(raw).digest("hex").slice(0, 12);
+}
+
+function formatPaginatedTextOutput(
+  rawText: string,
+  contentHash: string,
+  created: string,
+  startLineArg: number | undefined,
+  endLineArg: number | undefined,
+  byteOffsetArg: number | undefined,
+): FileToolExecutionOutput {
+  if (rawText === "") {
+    const completed = formatAgyTimestamp();
+    return {
+      text: `Created At: ${created}\nCompleted At: ${completed}\nContentHash: ${contentHash}\nFile is empty`,
+      images: [],
+    };
+  }
+
+  let text = rawText;
+  const trailingNewline = text.endsWith("\n");
+  if (trailingNewline) {
+    text = text.slice(0, -1);
+  }
+  const lines = text.split("\n");
+  const total = lines.length;
+
+  const start = Math.min(startLineArg ?? 1, total);
+  let end = endLineArg !== undefined ? Math.min(endLineArg, total) : total;
+  end = Math.min(end, start + MAX_READ_LINES - 1);
+
+  const rendered: string[] = [];
+  for (let i = start; i <= end; i += 1) {
+    rendered.push(`${i}: ${lines[i - 1]!}`);
+  }
+  const blob = rendered.join("\n");
+  const starts = charByteStarts(blob);
+  const blobLen = starts[starts.length - 1]!;
+
+  const offset = byteOffsetArg ?? 0;
+  if (offset > blobLen) {
+    throw new AgyToolExecutionError(
+      `invalid ByteOffset: offset ${offset} is beyond the content length (${blobLen} bytes) of lines ${start}-${end}`,
+    );
+  }
+
+  const truncated = offset + MAX_READ_BYTES < blobLen;
+  const sliceEnd = truncated ? largestCharStartLE(starts, offset + MAX_READ_BYTES) : blobLen;
+  let body = sliceRenderedBlob(blob, starts, offset, sliceEnd);
+
+  if (!truncated && !trailingNewline && end === total) {
+    body += "\n(no newline at end of file)";
+  }
+
+  let header: string;
+  if (offset === 0 && !truncated) {
+    header = `Showing lines ${start}-${end} of ${total}`;
+  } else {
+    header =
+      `Partial read (lines ${start}-${end} of ${total}). ` +
+      `Showing bytes ${offset}-${sliceEnd} of ${blobLen} in this line range`;
+    if (truncated) {
+      header +=
+        `, truncated at the 46080-byte limit. To read the rest of this line range, call this tool again with the same StartLine and EndLine and ByteOffset=${sliceEnd}`;
+    }
+    header += ".";
+  }
+
+  const completed = formatAgyTimestamp();
+  return {
+    text: `Created At: ${created}\nCompleted At: ${completed}\nContentHash: ${contentHash}\n${header}\n${redactSecrets(body)}`,
+    images: [],
+  };
+}
+
+export async function executeReadFile(
+  args: Record<string, unknown>,
+  optionsOrPolicy?: PathGuardPolicy | ReadFileOptions,
+): Promise<FileToolExecutionOutput> {
+  const options: ReadFileOptions = optionsOrPolicy && "workspace" in optionsOrPolicy
+    ? { policy: optionsOrPolicy }
+    : (optionsOrPolicy ?? {});
+  const policy = options.policy;
   const rawPath = String(args.Path ?? "");
   if (rawPath === "") {
     throw new AgyToolExecutionError("Path is required");
   }
-  const resolvedPath = parseAbsoluteToolPath(rawPath);
+  const resolvedPath = policy
+    ? resolveSafePath(rawPath, policy, { readOnly: true })
+    : parseAbsoluteToolPath(rawPath);
 
   const startLineArg = typeof args.StartLine === "number" ? args.StartLine : undefined;
   const endLineArg = typeof args.EndLine === "number" ? args.EndLine : undefined;
@@ -261,85 +362,43 @@ export function executeReadFile(args: Record<string, unknown>): FileToolExecutio
     throw new AgyToolExecutionError(`failed to read file: ${(err as Error).message}`);
   }
 
+  const contentHash = computeContentHash(raw);
+
   if (raw.length === 0) {
     const completed = formatAgyTimestamp();
     return {
-      text: `Created At: ${created}\nCompleted At: ${completed}\nFile is empty`,
+      text: `Created At: ${created}\nCompleted At: ${completed}\nContentHash: ${contentHash}\nFile is empty`,
       images: [],
     };
   }
 
   const mediaMime = sniffMultimodalMime(raw, resolvedPath);
   if (mediaMime) {
+    if (options.multimodalMode === "text_fallback") {
+      const fallbackText = await renderMultimodalTextFallback(resolvedPath, mediaMime, raw, {
+        multimodal: options.multimodal,
+        previewStore: options.previewStore,
+      });
+      if (fallbackText !== null) {
+        return formatPaginatedTextOutput(
+          fallbackText,
+          contentHash,
+          created,
+          startLineArg,
+          endLineArg,
+          byteOffsetArg,
+        );
+      }
+    }
     const completed = formatAgyTimestamp();
     return {
-      text: `Created At: ${created}\nCompleted At: ${completed}\nShowing binary file of type ${mediaMime}`,
+      text: `Created At: ${created}\nCompleted At: ${completed}\nContentHash: ${contentHash}\nShowing binary file of type ${mediaMime}`,
       images: [{ mimeType: mediaMime, data: raw.toString("base64") }],
     };
   }
 
-  let text = decodeTextStrict(raw, resolvedPath);
-  if (text === "") {
-    const completed = formatAgyTimestamp();
-    return {
-      text: `Created At: ${created}\nCompleted At: ${completed}\nFile is empty`,
-      images: [],
-    };
-  }
-
-  const trailingNewline = text.endsWith("\n");
-  if (trailingNewline) {
-    text = text.slice(0, -1);
-  }
-  const lines = text.split("\n");
-  const total = lines.length;
-
-  const start = Math.min(startLineArg ?? 1, total);
-  let end = endLineArg !== undefined ? Math.min(endLineArg, total) : total;
-  end = Math.min(end, start + MAX_READ_LINES - 1);
-
-  const rendered: string[] = [];
-  for (let i = start; i <= end; i += 1) {
-    rendered.push(`${i}: ${lines[i - 1]!}`);
-  }
-  const blob = rendered.join("\n");
-  const starts = charByteStarts(blob);
-  const blobLen = starts[starts.length - 1]!;
-
-  const offset = byteOffsetArg ?? 0;
-  if (offset > blobLen) {
-    throw new AgyToolExecutionError(
-      `invalid ByteOffset: offset ${offset} is beyond the content length (${blobLen} bytes) of lines ${start}-${end}`,
-    );
-  }
-
-  const truncated = offset + MAX_READ_BYTES < blobLen;
-  const sliceEnd = truncated ? largestCharStartLE(starts, offset + MAX_READ_BYTES) : blobLen;
-  let body = sliceRenderedBlob(blob, starts, offset, sliceEnd);
-
-  if (!truncated && !trailingNewline && end === total) {
-    body += "\n(no newline at end of file)";
-  }
-
-  let header: string;
-  if (offset === 0 && !truncated) {
-    header = `Showing lines ${start}-${end} of ${total}`;
-  } else {
-    header =
-      `Partial read (lines ${start}-${end} of ${total}). ` +
-      `Showing bytes ${offset}-${sliceEnd} of ${blobLen} in this line range`;
-    if (truncated) {
-      header +=
-        `, truncated at the 46080-byte limit. To read the rest of this line range, call this tool again with the same StartLine and EndLine and ByteOffset=${sliceEnd}`;
-    }
-    header += ".";
-  }
-
-  const completed = formatAgyTimestamp();
-  return {
-    text: `Created At: ${created}\nCompleted At: ${completed}\n${header}\n${body}`,
-    images: [],
-  };
+  const text = decodeTextStrict(raw, resolvedPath);
+  return formatPaginatedTextOutput(text, contentHash, created, startLineArg, endLineArg, byteOffsetArg);
 }
 
 function writeInPlacePreservingMode(filePath: string, data: Buffer): void {
@@ -352,9 +411,21 @@ function writeInPlacePreservingMode(filePath: string, data: Buffer): void {
   }
 }
 
-export function executeWriteFile(args: Record<string, unknown>): FileToolExecutionOutput {
+export interface WriteToolOptions {
+  policy?: PathGuardPolicy;
+  onBeforeWrite?: (safePath: string) => void;
+}
+
+export function executeWriteFile(
+  args: Record<string, unknown>,
+  optionsOrPolicy?: PathGuardPolicy | WriteToolOptions,
+): FileToolExecutionOutput {
+  const options: WriteToolOptions = optionsOrPolicy && "workspace" in optionsOrPolicy
+    ? { policy: optionsOrPolicy }
+    : (optionsOrPolicy ?? {});
+  const policy = options.policy;
   const rawPath = String(args.Path ?? "");
-  const targetPath = parseAbsoluteToolPath(rawPath);
+  const targetPath = policy ? resolveSafePath(rawPath, policy) : parseAbsoluteToolPath(rawPath);
   const cleanPath = cleanDisplayPath(targetPath);
   const content = String(args.Content ?? "");
   const overwrite = args.Overwrite === true;
@@ -410,11 +481,14 @@ export function executeWriteFile(args: Record<string, unknown>): FileToolExecuti
         const prefix =
           existingBytes.length > 0 && existingBytes[existingBytes.length - 1] !== 0x0a ? "\n" : "";
         const merged = Buffer.concat([existingBytes, Buffer.from(prefix + content, "utf8")]);
+        options.onBeforeWrite?.(cleanPath);
         writeInPlacePreservingMode(cleanPath, merged);
       } else {
+        options.onBeforeWrite?.(cleanPath);
         writeInPlacePreservingMode(cleanPath, Buffer.from(content, "utf8"));
       }
     } catch (err) {
+      if (err instanceof AgyToolExecutionError) throw err;
       const code = (err as NodeJS.ErrnoException).code;
       if (code === "EACCES" || code === "EPERM") {
         throw new AgyToolExecutionError(`open ${rawPath}: permission denied`);
@@ -423,8 +497,10 @@ export function executeWriteFile(args: Record<string, unknown>): FileToolExecuti
     }
   } else {
     try {
+      options.onBeforeWrite?.(cleanPath);
       writeFileSync(cleanPath, Buffer.from(content, "utf8"));
     } catch (err) {
+      if (err instanceof AgyToolExecutionError) throw err;
       const code = (err as NodeJS.ErrnoException).code;
       if (code === "EACCES" || code === "EPERM") {
         throw new AgyToolExecutionError(`open ${rawPath}: permission denied`);
@@ -555,9 +631,16 @@ function computeLineDiffCounts(oldStr: string, newStr: string): { added: number;
   return { added: m - common, removed: n - common };
 }
 
-export function executeEditFile(args: Record<string, unknown>): FileToolExecutionOutput {
+export function executeEditFile(
+  args: Record<string, unknown>,
+  optionsOrPolicy?: PathGuardPolicy | WriteToolOptions,
+): FileToolExecutionOutput {
+  const options: WriteToolOptions = optionsOrPolicy && "workspace" in optionsOrPolicy
+    ? { policy: optionsOrPolicy }
+    : (optionsOrPolicy ?? {});
+  const policy = options.policy;
   const rawPath = String(args.Path ?? "");
-  const resolvedPath = parseAbsoluteToolPath(rawPath);
+  const resolvedPath = policy ? resolveSafePath(rawPath, policy) : parseAbsoluteToolPath(rawPath);
   const cleanPath = cleanDisplayPath(resolvedPath);
   const target = String(args.Target ?? "");
   const replacement = String(args.Replacement ?? "");
@@ -611,6 +694,18 @@ export function executeEditFile(args: Record<string, unknown>): FileToolExecutio
     );
   }
 
+  const expectedHash = typeof args.ExpectedHash === "string"
+    ? args.ExpectedHash.trim().toLowerCase()
+    : "";
+  if (expectedHash.length > 0) {
+    const actualHash = computeContentHash(rawBytes);
+    if (actualHash !== expectedHash) {
+      throw new AgyToolExecutionError(
+        `edit_file conflict: ExpectedHash "${expectedHash}" does not match current file ContentHash "${actualHash}"; re-read ${cleanPath} before editing`,
+      );
+    }
+  }
+
   let content: string;
   try {
     content = new TextDecoder("utf-8", { fatal: true }).decode(rawBytes);
@@ -640,6 +735,11 @@ export function executeEditFile(args: Record<string, unknown>): FileToolExecutio
   }
 
   if (replaced.count === 0) {
+    if (containsRedactedMarker(target)) {
+      throw new AgyToolExecutionError(
+        "edit_file blocked: Target contains a secret redaction placeholder ([REDACTED:...]). Direct replacement of redacted secrets is disallowed; adjust Target to exclude the redacted line.",
+      );
+    }
     throw new AgyToolExecutionError(
       "target content not found in the file; the Target must exactly match existing file text, including whitespace",
     );
@@ -653,8 +753,10 @@ export function executeEditFile(args: Record<string, unknown>): FileToolExecutio
   const { added, removed } = computeLineDiffCounts(content, replaced.out);
 
   try {
+    options.onBeforeWrite?.(cleanPath);
     writeInPlacePreservingMode(cleanPath, Buffer.from(replaced.out, "utf8"));
   } catch (err) {
+    if (err instanceof AgyToolExecutionError) throw err;
     const code = (err as NodeJS.ErrnoException).code;
     if (code === "EACCES" || code === "EPERM") {
       throw new AgyToolExecutionError(`open ${cleanPath}: permission denied`);
@@ -666,6 +768,185 @@ export function executeEditFile(args: Record<string, unknown>): FileToolExecutio
   const noun = replaced.count === 1 ? "replacement" : "replacements";
   return {
     text: `Created At: ${created}\nCompleted At: ${completed}\nMade ${replaced.count} ${noun} in ${cleanPath} starting at line ${startLine} (+${added}/-${removed} lines).`,
+    images: [],
+  };
+}
+
+interface MultiEditItem {
+  Target: string;
+  Replacement: string;
+  AllowMultiple?: boolean;
+}
+
+interface MatchedEditSpan {
+  editIndex: number;
+  start: number;
+  end: number;
+  line: number;
+  endLine: number;
+  replacement: string;
+}
+
+function lineNumberAtOffset(text: string, offset: number): number {
+  let line = 1;
+  for (let i = 0; i < offset && i < text.length; i += 1) {
+    if (text.charCodeAt(i) === 10) line += 1;
+  }
+  return line;
+}
+
+export function executeMultiEditFile(
+  args: Record<string, unknown>,
+  options: WriteToolOptions = {},
+): FileToolExecutionOutput {
+  const created = formatAgyTimestamp();
+  const rawPath = String(args.Path ?? "");
+  const editsRaw = args.Edits;
+  const dryRun = args.DryRun === true;
+
+  const parsedPath = parseAbsoluteToolPath(rawPath);
+  const safePath = options.policy ? resolveSafePath(parsedPath, options.policy) : parsedPath;
+  const cleanPath = cleanDisplayPath(safePath);
+
+  if (!Array.isArray(editsRaw) || editsRaw.length === 0) {
+    throw new AgyToolExecutionError("multi_edit: Edits must be a non-empty array");
+  }
+
+  let st: ReturnType<typeof statSync>;
+  try {
+    st = statSync(cleanPath);
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException).code;
+    if (code === "ENOENT") {
+      throw new AgyToolExecutionError(`stat ${cleanPath}: no such file or directory`);
+    }
+    if (code === "EACCES" || code === "EPERM") {
+      throw new AgyToolExecutionError(`stat ${cleanPath}: permission denied`);
+    }
+    throw new AgyToolExecutionError((err as Error).message);
+  }
+
+  if (st.isDirectory()) {
+    throw new AgyToolExecutionError(`read ${cleanPath}: is a directory`);
+  }
+  if (st.size > MAX_FILE_SIZE_BYTES) {
+    throw new AgyToolExecutionError(
+      `file ${cleanPath} is too large (${st.size} bytes, max ${MAX_FILE_SIZE_BYTES})`,
+    );
+  }
+
+  let rawBytes: Buffer;
+  try {
+    rawBytes = readFileSync(cleanPath);
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException).code;
+    if (code === "EACCES" || code === "EPERM") {
+      throw new AgyToolExecutionError(`open ${cleanPath}: permission denied`);
+    }
+    throw new AgyToolExecutionError((err as Error).message);
+  }
+
+  const expectedHash = typeof args.ExpectedHash === "string"
+    ? args.ExpectedHash.trim().toLowerCase()
+    : "";
+  if (expectedHash.length > 0) {
+    const actualHash = computeContentHash(rawBytes);
+    if (actualHash !== expectedHash) {
+      throw new AgyToolExecutionError(
+        `multi_edit conflict: ExpectedHash "${expectedHash}" does not match current file ContentHash "${actualHash}"; re-read ${cleanPath} before editing`,
+      );
+    }
+  }
+
+  const content = decodeTextStrict(rawBytes, cleanPath);
+  const eolMode = detectEolMode(content);
+  const normContent = content.replace(/\r\n/g, "\n");
+
+  const spans: MatchedEditSpan[] = [];
+  for (let i = 0; i < editsRaw.length; i += 1) {
+    const item = editsRaw[i] as MultiEditItem;
+    const rawTarget = String(item.Target ?? "");
+    const rawRepl = String(item.Replacement ?? "");
+    const allowMultiple = item.AllowMultiple === true;
+
+    if (rawTarget.length === 0) {
+      throw new AgyToolExecutionError(`multi_edit: Edits[${i}].Target must be non-empty`);
+    }
+
+    const normTarget = rawTarget.replace(/\r\n/g, "\n");
+    const normRepl = rawRepl.replace(/\r\n/g, "\n");
+    const indices = findNonOverlappingIndices(normContent, normTarget);
+
+    if (indices.length === 0) {
+      throw new AgyToolExecutionError(
+        `multi_edit: Edits[${i}] target not found in ${cleanPath}`,
+      );
+    }
+    if (indices.length > 1 && !allowMultiple) {
+      const lines = indices.map((pos) => lineNumberAtOffset(normContent, pos));
+      throw new AgyToolExecutionError(
+        `multi_edit: Edits[${i}] target matched ${indices.length} times (lines ${lines.join(", ")}); set AllowMultiple: true or include more surrounding context`,
+      );
+    }
+
+    for (const start of indices) {
+      const end = start + normTarget.length;
+      spans.push({
+        editIndex: i,
+        start,
+        end,
+        line: lineNumberAtOffset(normContent, start),
+        endLine: lineNumberAtOffset(normContent, Math.max(start, end - 1)),
+        replacement: normRepl,
+      });
+    }
+  }
+
+  spans.sort((a, b) => a.start - b.start || a.end - b.end);
+  for (let i = 1; i < spans.length; i += 1) {
+    const prev = spans[i - 1]!;
+    const curr = spans[i]!;
+    if (prev.end > curr.start) {
+      throw new AgyToolExecutionError(
+        `multi_edit: overlapping edits detected between Edits[${prev.editIndex}] (lines ${prev.line}-${prev.endLine}) and Edits[${curr.editIndex}] (lines ${curr.line}-${curr.endLine}); aborted with zero changes`,
+      );
+    }
+  }
+
+  let outNorm = normContent;
+  for (let i = spans.length - 1; i >= 0; i -= 1) {
+    const s = spans[i]!;
+    outNorm = outNorm.slice(0, s.start) + s.replacement + outNorm.slice(s.end);
+  }
+  const finalContent = eolMode === "crlf" ? outNorm.replace(/\n/g, "\r\n") : outNorm;
+  const finalBytes = Buffer.from(finalContent, "utf8");
+  const newHash = computeContentHash(finalBytes);
+  const { added, removed } = computeLineDiffCounts(content, finalContent);
+
+  if (dryRun) {
+    const completed = formatAgyTimestamp();
+    return {
+      text: `Created At: ${created}\nCompleted At: ${completed}\nDryRun succeeded for ${cleanPath}: ${spans.length} replacement(s) across ${editsRaw.length} edit(s) (+${added}/-${removed} lines). Projected ContentHash: ${newHash}`,
+      images: [],
+    };
+  }
+
+  try {
+    options.onBeforeWrite?.(cleanPath);
+    writeInPlacePreservingMode(cleanPath, finalBytes);
+  } catch (err) {
+    if (err instanceof AgyToolExecutionError) throw err;
+    const code = (err as NodeJS.ErrnoException).code;
+    if (code === "EACCES" || code === "EPERM") {
+      throw new AgyToolExecutionError(`open ${cleanPath}: permission denied`);
+    }
+    throw new AgyToolExecutionError((err as Error).message);
+  }
+
+  const completed = formatAgyTimestamp();
+  const noun = spans.length === 1 ? "replacement" : "replacements";
+  return {
+    text: `Created At: ${created}\nCompleted At: ${completed}\nContentHash: ${newHash}\nMade ${spans.length} ${noun} across ${editsRaw.length} edit(s) in ${cleanPath} (+${added}/-${removed} lines).`,
     images: [],
   };
 }

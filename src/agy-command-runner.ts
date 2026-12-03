@@ -1,5 +1,4 @@
-import { execFileSync, spawn, type ChildProcess } from "node:child_process";
-import { appendFileSync, existsSync, mkdirSync, writeFileSync } from "node:fs";
+import { appendFileSync, mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import {
@@ -7,6 +6,9 @@ import {
   formatAgyTimestamp,
   formatAgyUtcTimestamp,
 } from "./agy-tool-schemas.js";
+import type { ShellSandboxConfig } from "./config.js";
+import { spawnShellCommand, type SpawnedCommandHandle } from "./pty-provider.js";
+import { redactSecrets, resolveSafePath, type PathGuardPolicy } from "./security.js";
 
 const MAX_TOOL_OUTPUT_BYTES = 10_240;
 const TAIL_PREVIEW_BYTES = 1_000;
@@ -15,127 +17,6 @@ const TAIL_PREVIEW_BYTES = 1_000;
 const ANSI_ESCAPE_RE =
   // eslint-disable-next-line no-control-regex
   /\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][\s\S]*?(?:\x07|\x1b\\)|\x1b[@-Z\\-_]/g;
-
-const PYTHON_PTY_SHIM = `
-import errno, fcntl, os, pty, select, signal, struct, sys, termios
-
-cmd = sys.argv[1]
-master_fd, slave_fd = pty.openpty()
-fcntl.ioctl(slave_fd, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 80, 0, 0))
-
-pid = os.fork()
-if pid == 0:
-    os.close(master_fd)
-    os.setsid()
-    try:
-        fcntl.ioctl(slave_fd, termios.TIOCSCTTY, 0)
-    except OSError:
-        pass
-    os.dup2(slave_fd, 0)
-    os.dup2(slave_fd, 1)
-    os.dup2(slave_fd, 2)
-    if slave_fd > 2:
-        os.close(slave_fd)
-    shell = "/bin/zsh" if os.path.exists("/bin/zsh") else os.environ.get("SHELL", "/bin/sh")
-    os.execv(shell, [os.path.basename(shell), "-c", cmd])
-
-os.close(slave_fd)
-try:
-    os.write(3, f"PID:{pid}\\n".encode("ascii"))
-except OSError:
-    pass
-
-stdin_open = True
-master_open = True
-reaped_status = None
-
-def drain_master_nonblocking():
-    os.set_blocking(master_fd, False)
-    while True:
-        try:
-            chunk = os.read(master_fd, 16384)
-            if not chunk:
-                break
-            os.write(1, chunk)
-        except OSError:
-            break
-
-while master_open:
-    if reaped_status is None:
-        try:
-            wpid, wstatus = os.waitpid(pid, os.WNOHANG)
-            if wpid == pid:
-                reaped_status = wstatus
-                drain_master_nonblocking()
-                break
-        except ChildProcessError:
-            break
-    rlist = [master_fd] + ([0] if stdin_open else [])
-    try:
-        ready, _, _ = select.select(rlist, [], [], 0.05)
-    except InterruptedError:
-        continue
-    if master_fd in ready:
-        try:
-            data = os.read(master_fd, 16384)
-            if not data:
-                master_open = False
-            else:
-                os.write(1, data)
-        except OSError as e:
-            if e.errno in (errno.EIO, errno.EBADF):
-                master_open = False
-            else:
-                raise
-    if stdin_open and 0 in ready:
-        try:
-            inp = os.read(0, 16384)
-            if not inp:
-                stdin_open = False
-            else:
-                os.write(master_fd, inp)
-        except OSError:
-            stdin_open = False
-
-try:
-    os.close(master_fd)
-except OSError:
-    pass
-
-if reaped_status is None:
-    _, status = os.waitpid(pid, 0)
-else:
-    status = reaped_status
-if os.WIFSIGNALED(status):
-    sig = os.WTERMSIG(status)
-    try:
-        os.write(3, f"SIG:{sig}\\n".encode("ascii"))
-    except OSError:
-        pass
-    os._exit(128 + sig)
-os._exit(os.WEXITSTATUS(status))
-`.trim();
-
-let cachedPythonBin: string | null | undefined;
-
-function detectPythonPtyBin(): string | null {
-  if (cachedPythonBin !== undefined) return cachedPythonBin;
-  if (process.platform === "win32") {
-    cachedPythonBin = null;
-    return null;
-  }
-  for (const candidate of ["/usr/bin/python3", "python3"]) {
-    try {
-      execFileSync(candidate, ["-c", "import pty"], { stdio: "ignore", timeout: 1_500 });
-      cachedPythonBin = candidate;
-      return candidate;
-    } catch {
-      // try next
-    }
-  }
-  cachedPythonBin = null;
-  return null;
-}
 
 export function stripAnsiAndDecode(raw: Buffer): string {
   const decoded = new TextDecoder("utf-8", { fatal: false }).decode(raw);
@@ -222,58 +103,7 @@ function formatGoStyleDurationSeconds(ms: number): string {
   return `${mins}m${secs}s`;
 }
 
-function collectDescendantPids(rootPid: number): number[] {
-  if (process.platform === "win32") return [];
-  const found: number[] = [];
-  const queue = [rootPid];
-  const seen = new Set<number>([rootPid]);
-  while (queue.length > 0) {
-    const parent = queue.shift()!;
-    try {
-      const out = execFileSync("pgrep", ["-P", String(parent)], {
-        encoding: "utf8",
-        stdio: ["ignore", "pipe", "ignore"],
-        timeout: 500,
-      }).trim();
-      if (!out) continue;
-      for (const line of out.split(/\s+/)) {
-        const pid = Number(line);
-        if (Number.isInteger(pid) && pid > 1 && !seen.has(pid)) {
-          seen.add(pid);
-          found.push(pid);
-          queue.push(pid);
-        }
-      }
-    } catch {
-      // no children
-    }
-  }
-  return found;
-}
 
-function killProcessTreeHard(shellPid: number | undefined, wrapperProc: ChildProcess): void {
-  const targetPid = shellPid ?? wrapperProc.pid;
-  if (targetPid && process.platform !== "win32") {
-    const descendants = collectDescendantPids(targetPid);
-    try {
-      process.kill(-targetPid, "SIGKILL");
-    } catch {
-      // ignore ESRCH
-    }
-    for (const dpid of descendants.reverse()) {
-      try {
-        process.kill(dpid, "SIGKILL");
-      } catch {
-        // ignore ESRCH
-      }
-    }
-  }
-  try {
-    wrapperProc.kill("SIGKILL");
-  } catch {
-    // ignore
-  }
-}
 
 export type TaskStatusEnum = "RUNNING" | "DONE" | "CANCELED";
 
@@ -301,7 +131,7 @@ export interface ManagedTaskRecord {
   stepOutputPath: string;
   cleanChunks: Buffer[];
   cleanByteLength: number;
-  proc: ChildProcess;
+  proc: SpawnedCommandHandle;
   shellPid?: number;
   backgrounded: boolean;
   fullResultDeliveredViaStatus: boolean;
@@ -319,9 +149,33 @@ export interface SessionTaskContext {
   markNoticeDelivered(sender: string): void;
 }
 
-function buildCommandEnv(workspace: string): NodeJS.ProcessEnv {
+const SENSITIVE_ENV_KEY_RE = /^(DEVSPACE_|SYNREX_|OAUTH_)|(_OWNER_TOKEN|_API_KEY|_SECRET_KEY|_ACCESS_TOKEN|_REFRESH_TOKEN|_PRIVATE_KEY|_PASSWORD)$/i;
+
+export function buildCommandEnv(
+  workspace: string,
+  sandbox?: ShellSandboxConfig,
+  baseEnv: NodeJS.ProcessEnv = process.env,
+): NodeJS.ProcessEnv {
+  const sanitized: NodeJS.ProcessEnv = {};
+  for (const [key, value] of Object.entries(baseEnv)) {
+    if (value === undefined) continue;
+    if (SENSITIVE_ENV_KEY_RE.test(key)) continue;
+    sanitized[key] = value;
+  }
+
+  const sandboxHome = sandbox?.homeDir ?? (sandbox?.uid !== undefined ? "/home/sandbox" : undefined);
   return {
-    ...process.env,
+    ...sanitized,
+    ...(sandboxHome
+      ? {
+          HOME: sandboxHome,
+          USER: "sandbox",
+          LOGNAME: "sandbox",
+          XDG_CONFIG_HOME: join(sandboxHome, ".config"),
+          XDG_CACHE_HOME: join(sandboxHome, ".cache"),
+          npm_config_cache: join(sandboxHome, ".npm"),
+        }
+      : {}),
     PWD: workspace,
     TERM: "dumb",
     COLUMNS: "80",
@@ -348,11 +202,16 @@ export async function executeRunCommand(
   ctx: SessionTaskContext,
   args: Record<string, unknown>,
   holdMs: number,
+  policy?: PathGuardPolicy,
+  sandbox?: ShellSandboxConfig,
 ): Promise<{ text: string; isError?: boolean }> {
   const commandLine = String(args.CommandLine ?? "");
   if (commandLine === "") {
     throw new AgyToolExecutionError("run_command: CommandLine is required");
   }
+  const safeCwd = policy
+    ? resolveSafePath(ctx.workspace, policy, { allowRelative: true })
+    : ctx.workspace;
   const toolSummary = String(args.toolSummary ?? "");
   const isDaemon = args.IsDaemon === true;
   const waitMsRaw = typeof args.WaitMsBeforeAsync === "number" ? args.WaitMsBeforeAsync : 5_000;
@@ -378,31 +237,12 @@ export async function executeRunCommand(
 
   const createdLocal = formatAgyTimestamp();
   const startUtc = formatAgyUtcTimestamp();
-  const env = buildCommandEnv(ctx.workspace);
-  const pyBin = detectPythonPtyBin();
-
-  let proc: ChildProcess;
-  if (pyBin) {
-    proc = spawn(pyBin, ["-c", PYTHON_PTY_SHIM, commandLine], {
-      cwd: ctx.workspace,
-      env,
-      stdio: ["pipe", "pipe", "pipe", "pipe"],
-    });
-  } else {
-    const shell =
-      process.platform === "win32"
-        ? process.env.COMSPEC || "cmd.exe"
-        : existsSync("/bin/zsh")
-          ? "/bin/zsh"
-          : process.env.SHELL || "/bin/sh";
-    const shellArgs = process.platform === "win32" ? ["/d", "/s", "/c", commandLine] : ["-c", commandLine];
-    proc = spawn(shell, shellArgs, {
-      cwd: ctx.workspace,
-      env,
-      detached: process.platform !== "win32",
-      stdio: ["pipe", "pipe", "pipe"],
-    });
-  }
+  const env = buildCommandEnv(safeCwd, sandbox);
+  const proc = await spawnShellCommand(commandLine, safeCwd, env, sandbox ? {
+    uid: sandbox.uid,
+    gid: sandbox.gid,
+    windowsAllowedExecutables: sandbox.windowsAllowedExecutables,
+  } : undefined);
 
   const record: ManagedTaskRecord = {
     taskId,
@@ -422,11 +262,12 @@ export async function executeRunCommand(
     cleanChunks: [],
     cleanByteLength: 0,
     proc,
-    shellPid: pyBin ? undefined : proc.pid,
+    shellPid: proc.usesPty ? undefined : proc.pid,
     backgrounded: false,
     fullResultDeliveredViaStatus: false,
     waiters: new Set(),
   };
+  ctx.tasksByStep.set(stepIndex, record);
 
   const onChunk = (chunk: Buffer) => {
     const cleaned = stripAnsiAndDecode(chunk);
@@ -442,34 +283,23 @@ export async function executeRunCommand(
     }
   };
 
-  proc.stdout?.on("data", onChunk);
-  proc.stderr?.on("data", onChunk);
-
-  if (pyBin && proc.stdio[3]) {
-    let ctrlBuf = "";
-    proc.stdio[3].on("data", (d: Buffer) => {
-      ctrlBuf += d.toString("utf8");
-      let nl: number;
-      while ((nl = ctrlBuf.indexOf("\n")) >= 0) {
-        const line = ctrlBuf.slice(0, nl).trim();
-        ctrlBuf = ctrlBuf.slice(nl + 1);
-        if (line.startsWith("PID:")) {
-          const parsedPid = Number(line.slice(4));
-          if (Number.isInteger(parsedPid) && parsedPid > 0) {
-            record.shellPid = parsedPid;
-          }
-        } else if (line.startsWith("SIG:")) {
-          const sigNum = Number(line.slice(4));
-          if (Number.isInteger(sigNum) && sigNum > 0) {
-            record.terminatedBySignal = sigNum;
-          }
-        }
+  proc.onData(onChunk);
+  proc.onControl((line) => {
+    if (line.startsWith("PID:")) {
+      const parsedPid = Number(line.slice(4));
+      if (Number.isInteger(parsedPid) && parsedPid > 0) {
+        record.shellPid = parsedPid;
       }
-    });
-  }
+    } else if (line.startsWith("SIG:")) {
+      const sigNum = Number(line.slice(4));
+      if (Number.isInteger(sigNum) && sigNum > 0) {
+        record.terminatedBySignal = sigNum;
+      }
+    }
+  });
 
   const exitPromise = new Promise<void>((resolveExit) => {
-    proc.once("close", (code, signal) => {
+    proc.onExit((code, signal) => {
       if (record.killedByUser) {
         record.status = "CANCELED";
       } else if (
@@ -499,7 +329,7 @@ export async function executeRunCommand(
             delivered: false,
           });
         } else {
-          const cleanOut = Buffer.concat(record.cleanChunks).toString("utf8");
+          const cleanOut = redactSecrets(Buffer.concat(record.cleanChunks).toString("utf8"));
           const rawBody = formatCompletedCommandBody(record.exitCode, cleanOut);
           const truncatedBody = truncateAndPersistOutput(rawBody, record.stepOutputPath);
           ctx.pushNotice({
@@ -531,7 +361,7 @@ export async function executeRunCommand(
       return { text: "Tool execution was canceled", isError: true };
     }
     const completedLocal = formatAgyTimestamp();
-    const cleanOut = Buffer.concat(record.cleanChunks).toString("utf8");
+    const cleanOut = redactSecrets(Buffer.concat(record.cleanChunks).toString("utf8"));
     const fullFormatted = formatCompletedCommandBody(record.exitCode, cleanOut, {
       created: createdLocal,
       completed: completedLocal,
@@ -546,7 +376,7 @@ export async function executeRunCommand(
   ctx.tasksByStep.set(stepIndex, record);
 
   const currentCleanBytes = Buffer.concat(record.cleanChunks);
-  const preview = buildTailLogPreview(currentCleanBytes);
+  const preview = redactSecrets(buildTailLogPreview(currentCleanBytes));
   let out =
     `Tool is running as a background task with task id: ${record.taskId}\n` +
     `Task logs are available at: ${record.logUri}`;
@@ -692,7 +522,7 @@ export async function executeManageTask(
     if (record.status === "DONE" && !record.fullResultDeliveredViaStatus) {
       record.fullResultDeliveredViaStatus = true;
       ctx.markNoticeDelivered(record.taskId);
-      const cleanOut = Buffer.concat(record.cleanChunks).toString("utf8");
+      const cleanOut = redactSecrets(Buffer.concat(record.cleanChunks).toString("utf8"));
       const rawBody = formatCompletedCommandBody(record.exitCode, cleanOut);
       const truncatedBody = truncateAndPersistOutput(rawBody, record.stepOutputPath);
       return {
@@ -703,7 +533,7 @@ export async function executeManageTask(
 
     const completed = formatAgyTimestamp();
     const cleanBytes = Buffer.concat(record.cleanChunks);
-    const preview = buildTailLogPreview(cleanBytes);
+    const preview = redactSecrets(buildTailLogPreview(cleanBytes));
     let out =
       `Created At: ${created}\nCompleted At: ${completed}\n` +
       `Task: ${record.taskId}\n` +
@@ -735,10 +565,11 @@ export async function executeManageTask(
         `cannot send_input task "${record.taskId}": task is not running (status: ${record.status})`,
       );
     }
-    if (!record.proc.stdin || record.proc.stdin.destroyed || !record.proc.stdin.writable) {
+    try {
+      record.proc.writeStdin(input);
+    } catch {
       throw new AgyToolExecutionError(`cannot send_input task "${record.taskId}": stdin is closed`);
     }
-    record.proc.stdin.write(Buffer.from(input, "utf8"));
     const completed = formatAgyTimestamp();
     return {
       text: `Created At: ${created}\nCompleted At: ${completed}\nInput sent to task "${record.taskId}".`,
@@ -757,7 +588,7 @@ export async function executeManageTask(
       );
     }
     record.killedByUser = true;
-    killProcessTreeHard(record.shellPid, record.proc);
+    record.proc.killTree(record.shellPid);
     await waitOnTaskRecord(record, 1_500);
     record.status = "CANCELED";
     const completed = formatAgyTimestamp();
@@ -774,7 +605,7 @@ export function killAllSessionTasks(tasksByStep: Map<number, ManagedTaskRecord>)
   for (const record of tasksByStep.values()) {
     if (record.status === "RUNNING") {
       record.killedByUser = true;
-      killProcessTreeHard(record.shellPid, record.proc);
+      record.proc.killTree(record.shellPid);
       record.status = "CANCELED";
       for (const w of [...record.waiters]) w();
       record.waiters.clear();

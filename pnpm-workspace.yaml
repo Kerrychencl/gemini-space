@@ -3,4 +3,5 @@ allowBuilds:
   esbuild: true
   koffi: true
   msgpackr-extract: false
+  node-pty: false
   protobufjs: false

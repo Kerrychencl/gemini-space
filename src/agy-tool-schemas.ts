@@ -1,3 +1,5 @@
+import { describeActiveShell } from "./pty-provider.js";
+
 export interface AgyFunctionDeclaration {
   name: string;
   description?: string;
@@ -52,6 +54,11 @@ export const AGY_BUILTIN_DECLARATIONS: readonly AgyFunctionDeclaration[] = [
           type: "INTEGER",
           description: "Start line to read (inclusive). Omit to read from the beginning of the file.",
         },
+        Workspace: {
+          type: "STRING",
+          minLength: 1,
+          description: "Optional named workspace key from config for this call (isolated from other sessions).",
+        },
       },
       required: ["Path"],
     },
@@ -88,6 +95,11 @@ export const AGY_BUILTIN_DECLARATIONS: readonly AgyFunctionDeclaration[] = [
           description: "The absolute path of the file to create.",
           minLength: "1",
         },
+        Workspace: {
+          type: "STRING",
+          minLength: 1,
+          description: "Optional named workspace key from config for this call (isolated from other sessions).",
+        },
       },
       required: ["Path", "Content"],
     },
@@ -106,6 +118,11 @@ export const AGY_BUILTIN_DECLARATIONS: readonly AgyFunctionDeclaration[] = [
           properties: ARTIFACT_METADATA_PROPERTIES,
           required: [...ARTIFACT_METADATA_REQUIRED],
         },
+        ExpectedHash: {
+          type: "STRING",
+          description:
+            "Optional 12-char SHA-256 ContentHash from read_file. When provided, edit_file aborts if the file on disk has changed.",
+        },
         Path: {
           type: "STRING",
           description: "The absolute path of the file to modify.",
@@ -121,14 +138,21 @@ export const AGY_BUILTIN_DECLARATIONS: readonly AgyFunctionDeclaration[] = [
             "The exact string to be replaced. This must be the exact character-sequence to be replaced, including whitespace. Be very careful to include any leading whitespace otherwise this will not work at all. If the string appears multiple times in the file, every occurrence is replaced.",
           minLength: "1",
         },
+        Workspace: {
+          type: "STRING",
+          minLength: 1,
+          description: "Optional named workspace key from config for this call (isolated from other sessions).",
+        },
       },
       required: ["Path", "Target", "Replacement"],
     },
   },
   {
     name: "run_command",
-    description:
-      "Execute a command in the workspace. Operating System: mac. Shell: zsh. Each command runs in a new session (working directory changes and environment variables do not persist across calls). Commands that do not finish within the specified wait time continue running in the background as tasks; the system will notify you when they finish, so do not poll their status or set timers to check on them.",
+    description: (() => {
+      const { os, shell } = describeActiveShell();
+      return `Execute a command in the workspace. Operating System: ${os}. Shell: ${shell}. Each command runs in a new session (working directory changes and environment variables do not persist across calls). Commands that do not finish within the specified wait time continue running in the background as tasks; the system will notify you when they finish, so do not poll their status or set timers to check on them.`;
+    })(),
     parameters: {
       type: "OBJECT",
       properties: {
@@ -150,6 +174,11 @@ export const AGY_BUILTIN_DECLARATIONS: readonly AgyFunctionDeclaration[] = [
           type: "STRING",
           description:
             "Brief 2-5 word noun phrase describing the command task. Capitalize like a sentence. Some examples: 'Git status check', 'Unit test execution', 'Package build', 'Dev server startup'.",
+        },
+        Workspace: {
+          type: "STRING",
+          minLength: 1,
+          description: "Optional named workspace key from config to run this command in (isolated to this call; does not mutate other sessions).",
         },
       },
       required: ["CommandLine", "toolSummary", "WaitMsBeforeAsync"],
@@ -178,6 +207,151 @@ export const AGY_BUILTIN_DECLARATIONS: readonly AgyFunctionDeclaration[] = [
         },
       },
       required: ["Action"],
+    },
+  },
+  {
+    name: "multi_edit",
+    description:
+      "Atomically apply multiple non-overlapping edits to a single file. All targets are dry-run matched and overlap-checked in memory before writing once. Returns the updated ContentHash.",
+    parameters: {
+      type: "OBJECT",
+      properties: {
+        Path: {
+          type: "STRING",
+          minLength: 1,
+          description: "The absolute path of the file to modify.",
+        },
+        Edits: {
+          type: "ARRAY",
+          minItems: 1,
+          maxItems: 50,
+          description: "List of non-overlapping target/replacement edits to apply atomically.",
+          items: {
+            type: "OBJECT",
+            properties: {
+              Target: {
+                type: "STRING",
+                minLength: 1,
+                description: "Exact string to replace, including whitespace.",
+              },
+              Replacement: {
+                type: "STRING",
+                description: "Replacement string. Leave empty to delete Target.",
+              },
+              AllowMultiple: {
+                type: "BOOLEAN",
+                description: "When true, replaces all occurrences of Target; otherwise fails if Target matches more than once.",
+              },
+            },
+            required: ["Target", "Replacement"],
+          },
+        },
+        ExpectedHash: {
+          type: "STRING",
+          description: "Optional 12-char SHA-256 ContentHash from read_file or previous edit. Aborts if the file on disk changed.",
+        },
+        DryRun: {
+          type: "BOOLEAN",
+          description: "When true, validates all matches and overlap rules and returns diff summary without writing to disk.",
+        },
+        Workspace: {
+          type: "STRING",
+          minLength: 1,
+          description: "Optional named workspace key from config for this call (isolated from other sessions).",
+        },
+      },
+      required: ["Path", "Edits"],
+    },
+  },
+  {
+    name: "run_diagnostics",
+    description:
+      "Run a configured or auto-detected project diagnostic check (tsc, ruff, pytest, eslint) and return compact structured issues (file, line, severity, code, message).",
+    parameters: {
+      type: "OBJECT",
+      properties: {
+        Profile: {
+          type: "STRING",
+          minLength: 1,
+          description: "Optional diagnostic profile name from config (or built-in 'tsc', 'ruff', 'pytest', 'eslint'). Omit for auto-detection.",
+        },
+        Paths: {
+          type: "ARRAY",
+          maxItems: 50,
+          description: "Optional list of target file or directory paths within allowedRoots.",
+          items: {
+            type: "STRING",
+            minLength: 1,
+          },
+        },
+        MaxIssues: {
+          type: "INTEGER",
+          minimum: 1,
+          maximum: 200,
+          description: "Optional maximum number of structured issues to return (default from config, max 200).",
+        },
+        Workspace: {
+          type: "STRING",
+          minLength: 1,
+          description: "Optional named workspace key from config to run diagnostics in (isolated to this call).",
+        },
+      },
+    },
+  },
+  {
+    name: "explore_workspace",
+    description:
+      "Composite read-only workspace explorer. Supports Mode='glob' (find files), 'grep' (regex/text search), 'tree' (directory tree), 'outline' (symbol/line-number index without reading full files), and 'workspaces' (list configured named workspaces and active session workspace).",
+    parameters: {
+      type: "OBJECT",
+      properties: {
+        Mode: {
+          type: "STRING",
+          enum: ["glob", "grep", "tree", "outline", "workspaces"],
+          description: "Exploration mode: 'glob', 'grep', 'tree', 'outline', or 'workspaces'.",
+        },
+        Workspace: {
+          type: "STRING",
+          minLength: 1,
+          description: "Optional named workspace key from config for this call (isolated from other sessions).",
+        },
+        Path: {
+          type: "STRING",
+          minLength: 1,
+          description: "Optional file or subdirectory path within the workspace.",
+        },
+        Pattern: {
+          type: "STRING",
+          minLength: 1,
+          description: "Glob pattern (for Mode='glob') or search pattern (for Mode='grep').",
+        },
+        Glob: {
+          type: "STRING",
+          minLength: 1,
+          description: "Optional file glob filter for Mode='grep' or Mode='outline'.",
+        },
+        Regex: {
+          type: "BOOLEAN",
+          description: "For Mode='grep': treat Pattern as regex (default true) or literal substring (false).",
+        },
+        CaseSensitive: {
+          type: "BOOLEAN",
+          description: "For Mode='grep': case-sensitive search (default false).",
+        },
+        MaxDepth: {
+          type: "INTEGER",
+          minimum: 1,
+          maximum: 10,
+          description: "For Mode='tree': maximum directory depth (default 3).",
+        },
+        MaxResults: {
+          type: "INTEGER",
+          minimum: 1,
+          maximum: 500,
+          description: "Maximum number of results/entries/symbols to return (default 100).",
+        },
+      },
+      required: ["Mode"],
     },
   },
 ];
@@ -289,6 +463,53 @@ function validateObjectAgainstSchema(
         continue;
       }
       validateObjectAgainstSchema(val as Record<string, unknown>, propSchema, ptr, bullets);
+    } else if (wantType === "array") {
+      if (!Array.isArray(val)) {
+        bullets.push(`at '${ptr}': got ${jsonTypeLabel(val)}, want array`);
+        continue;
+      }
+      const minItems = typeof propSchema.minItems === "number" ? propSchema.minItems : 0;
+      const maxItems = typeof propSchema.maxItems === "number" ? propSchema.maxItems : undefined;
+      if (minItems > 0 && val.length < minItems) {
+        bullets.push(`at '${ptr}': minItems: got ${val.length}, want at least ${minItems}`);
+        continue;
+      }
+      if (maxItems !== undefined && val.length > maxItems) {
+        bullets.push(`at '${ptr}': maxItems: got ${val.length}, want at most ${maxItems}`);
+        continue;
+      }
+      const itemSchema = propSchema.items as Record<string, unknown> | undefined;
+      if (itemSchema) {
+        const itemType = String(itemSchema.type ?? "").toLowerCase();
+        for (let idx = 0; idx < val.length; idx += 1) {
+          const item = val[idx];
+          const itemPtr = `${ptr}/${idx}`;
+          if (itemType === "string") {
+            if (typeof item !== "string") {
+              bullets.push(`at '${itemPtr}': got ${jsonTypeLabel(item)}, want string`);
+              continue;
+            }
+            const itemMinLen = typeof itemSchema.minLength === "number" ? itemSchema.minLength : 0;
+            if (itemMinLen > 0 && [...item].length < itemMinLen) {
+              bullets.push(`at '${itemPtr}': minLength: got ${[...item].length}, want ${itemMinLen}`);
+            }
+          } else if (itemType === "integer") {
+            if (typeof item !== "number" || !Number.isInteger(item)) {
+              bullets.push(`at '${itemPtr}': got ${jsonTypeLabel(item)}, want integer`);
+            }
+          } else if (itemType === "boolean") {
+            if (typeof item !== "boolean") {
+              bullets.push(`at '${itemPtr}': got ${jsonTypeLabel(item)}, want boolean`);
+            }
+          } else if (itemType === "object") {
+            if (!item || typeof item !== "object" || Array.isArray(item)) {
+              bullets.push(`at '${itemPtr}': got ${jsonTypeLabel(item)}, want object`);
+              continue;
+            }
+            validateObjectAgainstSchema(item as Record<string, unknown>, itemSchema, itemPtr, bullets);
+          }
+        }
+      }
     }
   }
 }

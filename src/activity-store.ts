@@ -1,4 +1,5 @@
 import { openDatabase, type DatabaseHandle } from "./db/client.js";
+import { redactSecrets } from "./security.js";
 
 export interface ActivityCallRecord {
   id: number;
@@ -16,6 +17,39 @@ export interface ActivitySessionSummary {
   callCount: number;
   errorCount: number;
   lastCallAt: string;
+}
+
+export interface SlowCommandStat {
+  id: number;
+  createdAt: string;
+  mcpSessionId: string;
+  commandPreview: string;
+  durationMs: number;
+  isError: boolean;
+}
+
+export interface HeavySessionStat {
+  mcpSessionId: string;
+  callCount: number;
+  errorCount: number;
+  totalOutputBytes: number;
+  avgDurationMs: number;
+}
+
+export interface ToolPerfStat {
+  tool: string;
+  callCount: number;
+  errorCount: number;
+  errorRate: number;
+  avgDurationMs: number;
+  totalOutputBytes: number;
+}
+
+export interface BottleneckStats {
+  slowThresholdMs: number;
+  slowCommands: SlowCommandStat[];
+  heavySessions: HeavySessionStat[];
+  toolStats: ToolPerfStat[];
 }
 
 const MAX_ARGS_CHARS = 8_000;
@@ -43,17 +77,18 @@ export class ActivityStore {
     const createdAt = new Date().toISOString();
     let argsJson = "{}";
     try {
-      argsJson = JSON.stringify(entry.args ?? {}).slice(0, MAX_ARGS_CHARS);
+      argsJson = redactSecrets(JSON.stringify(entry.args ?? {})).slice(0, MAX_ARGS_CHARS);
     } catch {
       argsJson = "{}";
     }
-    const outputPreview = entry.outputText.slice(0, MAX_OUTPUT_CHARS);
+    const outputBytes = Buffer.byteLength(entry.outputText, "utf8");
+    const outputPreview = redactSecrets(entry.outputText).slice(0, MAX_OUTPUT_CHARS);
 
     this.database.sqlite
       .prepare(
         `insert into mcp_activity_calls
-          (created_at, mcp_session_id, tool, args_json, output_preview, duration_ms, is_error)
-         values (?, ?, ?, ?, ?, ?, ?)`,
+          (created_at, mcp_session_id, tool, args_json, output_preview, output_bytes, duration_ms, is_error)
+         values (?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .run(
         createdAt,
@@ -61,6 +96,7 @@ export class ActivityStore {
         entry.tool,
         argsJson,
         outputPreview,
+        outputBytes,
         Math.max(0, Math.round(entry.durationMs)),
         entry.isError ? 1 : 0,
       );
@@ -134,6 +170,97 @@ export class ActivityStore {
       durationMs: Number(r.duration_ms),
       isError: Number(r.is_error) !== 0,
     }));
+  }
+
+  getBottleneckStats(holdMs = 45_000): BottleneckStats {
+    const slowThresholdMs = Math.max(1_000, holdMs - 500);
+
+    const slowRows = this.database.sqlite
+      .prepare(
+        `select id, created_at, mcp_session_id, args_json, duration_ms, is_error
+         from mcp_activity_calls
+         where tool = 'run_command' and duration_ms >= ?
+         order by duration_ms desc, id desc
+         limit 10`,
+      )
+      .all(slowThresholdMs) as Array<Record<string, unknown>>;
+
+    const slowCommands: SlowCommandStat[] = slowRows.map((r) => {
+      let cmd = String(r.args_json ?? "{}");
+      try {
+        const parsed = JSON.parse(cmd) as { CommandLine?: unknown };
+        if (typeof parsed.CommandLine === "string") {
+          cmd = parsed.CommandLine;
+        }
+      } catch {
+        // keep raw args_json
+      }
+      return {
+        id: Number(r.id ?? 0),
+        createdAt: String(r.created_at ?? ""),
+        mcpSessionId: String(r.mcp_session_id ?? "stateless"),
+        commandPreview: redactSecrets(cmd).slice(0, 200),
+        durationMs: Number(r.duration_ms ?? 0),
+        isError: Number(r.is_error ?? 0) !== 0,
+      };
+    });
+
+    const sessionRows = this.database.sqlite
+      .prepare(
+        `select
+           mcp_session_id,
+           count(*) as call_count,
+           coalesce(sum(is_error), 0) as error_count,
+           coalesce(sum(output_bytes), 0) as total_output_bytes,
+           coalesce(avg(duration_ms), 0) as avg_duration_ms
+         from mcp_activity_calls
+         group by mcp_session_id
+         order by total_output_bytes desc, call_count desc
+         limit 10`,
+      )
+      .all() as Array<Record<string, unknown>>;
+
+    const heavySessions: HeavySessionStat[] = sessionRows.map((r) => ({
+      mcpSessionId: String(r.mcp_session_id ?? "stateless"),
+      callCount: Number(r.call_count ?? 0),
+      errorCount: Number(r.error_count ?? 0),
+      totalOutputBytes: Number(r.total_output_bytes ?? 0),
+      avgDurationMs: Math.round(Number(r.avg_duration_ms ?? 0)),
+    }));
+
+    const toolRows = this.database.sqlite
+      .prepare(
+        `select
+           tool,
+           count(*) as call_count,
+           coalesce(sum(is_error), 0) as error_count,
+           coalesce(avg(duration_ms), 0) as avg_duration_ms,
+           coalesce(sum(output_bytes), 0) as total_output_bytes
+         from mcp_activity_calls
+         group by tool
+         order by call_count desc`,
+      )
+      .all() as Array<Record<string, unknown>>;
+
+    const toolStats: ToolPerfStat[] = toolRows.map((r) => {
+      const callCount = Number(r.call_count ?? 0);
+      const errorCount = Number(r.error_count ?? 0);
+      return {
+        tool: String(r.tool ?? ""),
+        callCount,
+        errorCount,
+        errorRate: callCount > 0 ? Math.round((errorCount / callCount) * 1000) / 10 : 0,
+        avgDurationMs: Math.round(Number(r.avg_duration_ms ?? 0)),
+        totalOutputBytes: Number(r.total_output_bytes ?? 0),
+      };
+    });
+
+    return {
+      slowThresholdMs,
+      slowCommands,
+      heavySessions,
+      toolStats,
+    };
   }
 
   close(): void {

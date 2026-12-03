@@ -10,14 +10,19 @@ import { resourceUrlFromServerUrl } from "@modelcontextprotocol/sdk/shared/auth-
 import { CallToolRequestSchema, ListToolsRequestSchema } from "@modelcontextprotocol/sdk/types.js";
 import express, { type NextFunction, type Request, type Response } from "express";
 import { ActivityStore } from "./activity-store.js";
-import { createActivityWebRouter, WORKSPACE_WEB_PATH } from "./activity-web.js";
+import { createActivityWebRouter, type ActivityWebRouter, WORKSPACE_WEB_PATH } from "./activity-web.js";
 import { AgyBridge, buildServerInstructions, type BridgeToolCallResult } from "./agy-bridge.js";
 import { CodeModeManager, codeModeToolDefinitions } from "./code-mode.js";
 import { loadConfig, type ServerConfig } from "./config.js";
+import { HitlGate } from "./hitl-gate.js";
 import { logEvent, requestIp, requestPath } from "./logger.js";
+import { ImagePreviewStore } from "./multimodal.js";
 import { SingleUserOAuthProvider } from "./oauth-provider.js";
+import { redactSecrets } from "./security.js";
 import { shutdownHttpServer } from "./server-shutdown.js";
-import { discoverLocalSkills, formatSkillsForInstructions } from "./skills.js";
+import { SkillRegistry } from "./skills.js";
+import { CheckpointStore } from "./checkpoint-store.js";
+import { SnapshotStore } from "./snapshot-store.js";
 import { DEVSPACE_VERSION } from "./version.js";
 
 export interface RunningServer {
@@ -80,24 +85,43 @@ export async function createServer(
   });
 
   const ownsBridge = !options.bridge;
-  const bridge = options.bridge ?? new AgyBridge(config.agy, config.logging);
+  const hitlGate = config.security?.hitl
+    ? new HitlGate(config.stateDir, config.security.hitl, { workspace: config.agy.workspace })
+    : undefined;
+  const previewStore = new ImagePreviewStore();
+  const snapshotStore = new SnapshotStore(config.stateDir);
+  const checkpointStore = new CheckpointStore(config.stateDir, snapshotStore);
+  const bridge = options.bridge ?? new AgyBridge(config.agy, config.logging, {
+    security: config.security,
+    diagnostics: config.diagnostics,
+    workspaces: config.workspaces,
+    hitl: hitlGate,
+    previewStore,
+    snapshotStore,
+    checkpointStore,
+  });
   if (ownsBridge) {
     await bridge.start();
   }
 
   const codeMode = config.codeMode.enabled
-    ? new CodeModeManager(bridge, config.agy.holdMs)
+    ? new CodeModeManager(bridge, config.agy.holdMs, {
+      allowFetch: config.codeMode.allowFetch,
+      memoryLimitMb: config.codeMode.memoryLimitMb,
+      timeoutMs: config.codeMode.timeoutMs,
+    })
     : undefined;
 
   const activityStore = config.activity.enabled || config.ui.enabled
     ? new ActivityStore(config.stateDir, config.activity.maxCalls)
     : undefined;
 
-  const discoveredSkills = discoverLocalSkills(config.skills);
-  const instructions = buildServerInstructions(config.agy.holdMs, {
-    skillsSection: formatSkillsForInstructions(discoveredSkills),
-    codeModeEnabled: Boolean(codeMode),
-  });
+  const skillRegistry = new SkillRegistry(config.skills);
+  const buildDynamicInstructions = () =>
+    buildServerInstructions(config.agy.holdMs, {
+      skillsSection: skillRegistry.getInstructionsSection(),
+      codeModeEnabled: Boolean(codeMode),
+    });
 
   app.use(
     mcpAuthRouter({
@@ -110,15 +134,25 @@ export async function createServer(
     }),
   );
 
+  let webRouter: ActivityWebRouter | undefined;
   if (config.ui.enabled && activityStore) {
-    app.use(
-      WORKSPACE_WEB_PATH,
-      createActivityWebRouter({
-        ownerToken: config.oauth.ownerToken,
-        activity: activityStore,
-        activeMcpSessions: () => bridge.activeSessionCount(),
-      }),
-    );
+    webRouter = createActivityWebRouter({
+      ownerToken: config.oauth.ownerToken,
+      activity: activityStore,
+      hitl: hitlGate,
+      previewStore,
+      snapshotStore,
+      checkpointStore,
+      workspace: config.agy.workspace,
+      pathGuardPolicy: bridge.getPathGuardPolicy(),
+      withPathWriteLock: (p, fn) => bridge.withPathWriteLock(p, fn),
+      listRunningTasks: () => bridge.listRunningTasks(),
+      killRunningTask: (sid, tid) => bridge.killRunningTask(sid, tid),
+      holdMs: config.agy.holdMs,
+      publicBaseUrl: config.publicBaseUrl,
+      activeMcpSessions: () => bridge.activeSessionCount(),
+    });
+    app.use(WORKSPACE_WEB_PATH, webRouter);
   }
 
   app.get("/healthz", (_req, res) => {
@@ -127,7 +161,7 @@ export async function createServer(
       name: "devspace-agy-bridge",
       version: DEVSPACE_VERSION,
       activeSessions: bridge.activeSessionCount(),
-      skillsCount: discoveredSkills.length,
+      skillsCount: skillRegistry.getSkills().length,
       codeMode: Boolean(codeMode),
       webUi: config.ui.enabled,
     });
@@ -157,6 +191,15 @@ export async function createServer(
       }
 
       const incomingSessionId = req.header("mcp-session-id")?.trim() || undefined;
+      const incomingWorkspace = req.header("x-devspace-workspace")?.trim() || undefined;
+      if (incomingSessionId && incomingWorkspace) {
+        try {
+          bridge.setSessionWorkspace(incomingSessionId, incomingWorkspace);
+        } catch (wsErr) {
+          sendJsonRpcError(res, 400, -32602, wsErr instanceof Error ? wsErr.message : String(wsErr));
+          return;
+        }
+      }
 
       if (req.method === "DELETE") {
         bridge.dropMcpSession(incomingSessionId);
@@ -178,13 +221,15 @@ export async function createServer(
         { name: "devspace", version: DEVSPACE_VERSION },
         {
           capabilities: { tools: {} },
-          instructions,
+          instructions: buildDynamicInstructions(),
         },
       );
 
       mcpServer.setRequestHandler(ListToolsRequestSchema, async () => {
         const agyTools = await bridge.listTools();
-        const extraTools = codeMode ? codeModeToolDefinitions(config.agy.holdMs) : [];
+        const extraTools = codeMode
+          ? codeModeToolDefinitions(config.agy.holdMs, { allowFetch: config.codeMode.allowFetch })
+          : [];
         return { tools: [...agyTools, ...extraTools] };
       });
 
@@ -204,7 +249,7 @@ export async function createServer(
             content: [
               {
                 type: "text" as const,
-                text: error instanceof Error ? error.message : String(error),
+                text: redactSecrets(error instanceof Error ? error.message : String(error)),
               },
             ],
             isError: true,
@@ -268,11 +313,16 @@ export async function createServer(
     bridge,
     close: () => {
       closePromise ??= (async () => {
+        webRouter?.close();
         await codeMode?.close();
         if (ownsBridge) {
           await bridge.close();
         }
+        checkpointStore.close();
+        snapshotStore.close();
         activityStore?.close();
+        hitlGate?.close();
+        skillRegistry.close();
         oauthProvider.close();
       })();
       return closePromise;

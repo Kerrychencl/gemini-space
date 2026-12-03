@@ -1,0 +1,36 @@
+services:
+  gemini-space:
+    build: .
+    image: gemini-space:latest
+    container_name: gemini-space
+    restart: unless-stopped
+    init: true
+    ports:
+      - "7676:7676"
+    environment:
+      - DEVSPACE_HOST=0.0.0.0
+      - DEVSPACE_LISTEN_PORT=7676
+      - DEVSPACE_CONFIG_DIR=/root/.devspace
+      - DEVSPACE_AGY_WORKSPACE=/workspace
+      - DEVSPACE_SHELL_UID=1001
+      - DEVSPACE_SHELL_GID=1001
+      - DEVSPACE_SHELL_HOME=/home/sandbox
+      # Optional: specify custom owner password (min 16 chars). If unset, one is auto-generated.
+      # - DEVSPACE_OAUTH_OWNER_TOKEN=your-at-least-16-char-password
+      # Optional: specify public tunnel URL (Tailscale Funnel / Cloudflare Tunnel / Ngrok)
+      # - DEVSPACE_PUBLIC_BASE_URL=https://your-machine.your-tailnet.ts.net
+      # Optional: allowed hosts (* or comma-separated domains)
+      # - DEVSPACE_ALLOWED_HOSTS=*
+    volumes:
+      # Sensitive state (auth.json, SQLite DB, agy-home) in Linux named volumes
+      - devspace_private:/root/.devspace
+      - devspace_state:/root/.local/share/devspace
+      # Editable config and skills mounted read-only (parent dir is 0700 root:root)
+      - ./data/config.jsonc:/root/.devspace/config.jsonc:ro
+      - ./data/skills:/root/.devspace/skills:ro
+      # Workspace mount
+      - ./workspace:/workspace
+
+volumes:
+  devspace_private:
+  devspace_state:

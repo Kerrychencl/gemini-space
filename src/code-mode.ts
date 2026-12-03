@@ -1,12 +1,20 @@
 import { randomUUID } from "node:crypto";
-import vm from "node:vm";
+import { existsSync, mkdirSync, readFileSync, statSync, unlinkSync, writeFileSync } from "node:fs";
+import { dirname } from "node:path";
+import { fileURLToPath } from "node:url";
+import { Worker } from "node:worker_threads";
 import type { AgyBridge, BridgeToolCallResult, ExposedMcpTool } from "./agy-bridge.js";
+import { executeCodeModeGlob, executeCodeModeGrep, executeCodeModeTree } from "./code-mode-search.js";
 import { cleanGeminiToolSchema } from "./schema-clean.js";
+import { redactSecrets, resolveSafePath } from "./security.js";
 
 const MAX_RUNNING_EXECUTIONS = 6;
-const MAX_SCRIPT_MS = 5 * 60_000;
+const DEFAULT_SCRIPT_TIMEOUT_MS = 300_000;
+const DEFAULT_MEMORY_LIMIT_MB = 256;
 const MAX_CALLS_PER_SCRIPT = 64;
 const COMPLETED_TTL_MS = 10 * 60_000;
+const MAX_SNAPSHOT_FILE_BYTES = 2 * 1024 * 1024; // 2 MB
+const MAX_SNAPSHOT_TOTAL_BYTES = 20 * 1024 * 1024; // 20 MB
 
 export type CodeExecutionStatus = "running" | "completed" | "failed" | "cancelled";
 
@@ -20,19 +28,34 @@ export interface CodeExecutionSnapshot {
   execution_id: string;
   status: CodeExecutionStatus;
   running: boolean;
+  dryRun?: boolean;
+  rolledBackFiles?: string[];
   result?: unknown;
   logs: string[];
   calls: CodeToolCallTrace[];
   error?: string;
 }
 
+export interface CodeModeOptions {
+  allowFetch?: boolean;
+  memoryLimitMb?: number;
+  timeoutMs?: number;
+}
+
+interface RollbackSnapshot {
+  existed: boolean;
+  bytes: Buffer | null;
+}
+
 interface ActiveExecution {
   id: string;
   mcpSessionId: string;
+  dryRun: boolean;
   status: CodeExecutionStatus;
-  controller: AbortController;
+  abort: (reason: string) => void;
   logs: string[];
   calls: CodeToolCallTrace[];
+  rolledBackFiles: string[];
   result?: unknown;
   error?: string;
   done: Promise<void>;
@@ -46,14 +69,15 @@ export const CODE_MODE_TOOL_NAMES = [
   "cancel_execution",
 ] as const;
 
-export function codeModeToolDefinitions(holdMs: number): ExposedMcpTool[] {
+export function codeModeToolDefinitions(holdMs: number, options?: CodeModeOptions): ExposedMcpTool[] {
   const holdSec = Math.round(holdMs / 1000);
+  const fetchNote = options?.allowFetch ? ", `fetch`" : "";
   return [
     {
       name: "execute",
       description: [
-        "Execute an async JavaScript snippet on the local Mac to batch multiple agy tool calls in one round trip.",
-        "Available globals: `tools.read_file(args)`, `tools.write_file(args)`, `tools.edit_file(args)`, `tools.run_command(args)`, `tools.manage_task(args)` (each returns `{ text, isError, content }`), `console.log(...)`, `sleep(ms)`, `fetch`, `Buffer`, `URL`.",
+        "Execute an async JavaScript snippet in an isolated worker thread to batch multiple agy tool calls in one round trip.",
+        `Available globals: \`tools.read_file(args)\`, \`tools.write_file(args)\`, \`tools.edit_file(args)\`, \`tools.multi_edit(args)\`, \`tools.explore_workspace(args)\`, \`tools.run_diagnostics(args)\`, \`tools.run_command(args)\`, \`tools.manage_task(args)\`, \`tools.glob(args)\`, \`tools.grep(args)\`, \`tools.tree(args)\`, \`console.log(...)\`, \`sleep(ms)\`${fetchNote}, \`Buffer\`, \`URL\`.`,
         `Use \`return <value>\` to return JSON-serializable data. Holds up to ${holdSec}s; if still running, returns \`execution_id\` for \`poll_execution\`.`,
       ].join(" "),
       inputSchema: cleanGeminiToolSchema({
@@ -62,6 +86,10 @@ export function codeModeToolDefinitions(holdMs: number): ExposedMcpTool[] {
           code: {
             type: "string",
             description: "Async JavaScript body to run (top-level await and return are supported).",
+          },
+          dryRun: {
+            type: "boolean",
+            description: "Optional. When true, automatically rolls back any write_file/edit_file changes made during the script after completion (does not roll back run_command side effects).",
           },
           yield_time_ms: {
             type: "integer",
@@ -110,14 +138,31 @@ export function codeModeToolDefinitions(holdMs: number): ExposedMcpTool[] {
   ];
 }
 
+function resolveWorkerEntry(): { url: URL; isTs: boolean } {
+  const selfPath = fileURLToPath(import.meta.url);
+  const isTs = selfPath.endsWith(".ts");
+  return {
+    url: new URL(isTs ? "./code-mode-worker.ts" : "./code-mode-worker.js", import.meta.url),
+    isTs,
+  };
+}
+
 export class CodeModeManager {
   private readonly executions = new Map<string, ActiveExecution>();
   private closed = false;
+  private readonly allowFetch: boolean;
+  private readonly memoryLimitMb: number;
+  private readonly timeoutMs: number;
 
   constructor(
     private readonly bridge: AgyBridge,
     private readonly defaultHoldMs: number,
-  ) {}
+    options: CodeModeOptions = {},
+  ) {
+    this.allowFetch = Boolean(options.allowFetch);
+    this.memoryLimitMb = options.memoryLimitMb ?? DEFAULT_MEMORY_LIMIT_MB;
+    this.timeoutMs = options.timeoutMs ?? DEFAULT_SCRIPT_TIMEOUT_MS;
+  }
 
   isCodeModeTool(name: string): boolean {
     return (CODE_MODE_TOOL_NAMES as readonly string[]).includes(name);
@@ -137,8 +182,9 @@ export class CodeModeManager {
         if (!code.trim()) {
           return errorResult("execute requires a non-empty `code` string.");
         }
+        const dryRun = args.dryRun === true;
         const yieldMs = clampYieldMs(args.yield_time_ms, this.defaultHoldMs);
-        const snap = await this.start(sessionKey, code, yieldMs);
+        const snap = await this.start(sessionKey, code, yieldMs, dryRun);
         return snapshotToResult(snap);
       }
 
@@ -157,11 +203,16 @@ export class CodeModeManager {
 
       return errorResult(`Unknown Code Mode tool: ${name}`);
     } catch (error) {
-      return errorResult(error instanceof Error ? error.message : String(error));
+      return errorResult(redactSecrets(error instanceof Error ? error.message : String(error)));
     }
   }
 
-  async start(mcpSessionId: string, code: string, yieldMs: number): Promise<CodeExecutionSnapshot> {
+  async start(
+    mcpSessionId: string,
+    code: string,
+    yieldMs: number,
+    dryRun = false,
+  ): Promise<CodeExecutionSnapshot> {
     if (this.closed) {
       throw new Error("Server is shutting down; Code Mode cannot start new scripts.");
     }
@@ -176,10 +227,12 @@ export class CodeModeManager {
     const execution: ActiveExecution = {
       id,
       mcpSessionId,
+      dryRun,
       status: "running",
-      controller: new AbortController(),
+      abort: () => {},
       logs: [],
       calls: [],
+      rolledBackFiles: [],
       done: Promise.resolve(),
       waiters: new Set(),
     };
@@ -207,7 +260,7 @@ export class CodeModeManager {
       throw new Error(`Unknown or expired execution_id: ${id}`);
     }
     if (execution.status === "running") {
-      execution.controller.abort(new Error("Execution cancelled by caller."));
+      execution.abort("Execution cancelled by caller.");
       await this.waitForCompletion(execution, 2_000);
     }
     return this.snapshot(execution);
@@ -218,10 +271,11 @@ export class CodeModeManager {
     for (const execution of this.executions.values()) {
       if (execution.cleanupTimer) clearTimeout(execution.cleanupTimer);
       if (execution.status === "running") {
-        execution.controller.abort(new Error("Server shutting down."));
+        execution.abort("Server shutting down.");
       }
       for (const w of [...execution.waiters]) w();
     }
+    await Promise.allSettled([...this.executions.values()].map((e) => e.done));
     this.executions.clear();
   }
 
@@ -246,6 +300,8 @@ export class CodeModeManager {
       execution_id: execution.id,
       status: execution.status,
       running: execution.status === "running",
+      ...(execution.dryRun ? { dryRun: true } : {}),
+      ...(execution.rolledBackFiles.length > 0 ? { rolledBackFiles: [...execution.rolledBackFiles] } : {}),
       ...(execution.result !== undefined ? { result: execution.result } : {}),
       logs: [...execution.logs],
       calls: [...execution.calls],
@@ -254,111 +310,296 @@ export class CodeModeManager {
   }
 
   private async runScript(execution: ActiveExecution, code: string): Promise<void> {
-    const { signal } = execution.controller;
-    const scriptTimeout = setTimeout(() => {
-      execution.controller.abort(new Error(`Code Mode script exceeded ${MAX_SCRIPT_MS / 1000}s limit.`));
-    }, MAX_SCRIPT_MS);
+    const snapshots = new Map<string, RollbackSnapshot>();
+    let totalSnapshotBytes = 0;
 
-    let callCount = 0;
-    const makeToolWrapper = (toolName: string) => async (toolArgs: Record<string, unknown> = {}) => {
-      if (signal.aborted) {
-        throw new Error(String(signal.reason instanceof Error ? signal.reason.message : "Execution cancelled."));
+    const captureRollbackSnapshot = (rawPath: string) => {
+      const policy = this.bridge.getPathGuardPolicy(execution.mcpSessionId);
+      const targetPath = policy ? resolveSafePath(rawPath, policy) : rawPath;
+      if (snapshots.has(targetPath)) return;
+
+      if (!existsSync(targetPath)) {
+        snapshots.set(targetPath, { existed: false, bytes: null });
+        return;
       }
-      callCount += 1;
-      if (callCount > MAX_CALLS_PER_SCRIPT) {
-        throw new Error(`Code Mode script exceeded limit of ${MAX_CALLS_PER_SCRIPT} tool calls.`);
+
+      const st = statSync(targetPath);
+      if (!st.isFile()) return;
+      if (st.size > MAX_SNAPSHOT_FILE_BYTES) {
+        throw new Error(
+          `Code Mode rollback limit: "${targetPath}" (${st.size} bytes) exceeds 2 MB per-file snapshot limit.`,
+        );
       }
-      const t0 = Date.now();
-      const res = await this.bridge.callTool(execution.mcpSessionId, toolName, toolArgs);
-      const durationMs = Date.now() - t0;
-      const text = res.content
-        .map((c) => (c.type === "text" ? c.text : ""))
-        .filter(Boolean)
-        .join("\n");
-      execution.calls.push({
-        tool: toolName,
-        durationMs,
-        isError: Boolean(res.isError),
-      });
-      if (res.isError) {
-        throw new Error(`${toolName} failed: ${text}`);
+      if (totalSnapshotBytes + st.size > MAX_SNAPSHOT_TOTAL_BYTES) {
+        throw new Error("Code Mode rollback limit: total snapshot buffer exceeded 20 MB.");
       }
-      return { text, isError: false, content: res.content };
+
+      const bytes = readFileSync(targetPath);
+      totalSnapshotBytes += bytes.length;
+      snapshots.set(targetPath, { existed: true, bytes });
     };
+
+    const restoreRollbackSnapshots = async () => {
+      if (snapshots.size === 0) return;
+      const policy = this.bridge.getPathGuardPolicy(execution.mcpSessionId);
+      const entries = [...snapshots.entries()].reverse();
+      for (const [filePath, snap] of entries) {
+        try {
+          const safePath = policy ? resolveSafePath(filePath, policy) : filePath;
+          await this.bridge.withPathWriteLock(safePath, async () => {
+            if (!snap.existed) {
+              if (existsSync(safePath)) unlinkSync(safePath);
+            } else if (snap.bytes !== null) {
+              mkdirSync(dirname(safePath), { recursive: true });
+              writeFileSync(safePath, snap.bytes);
+            }
+          });
+          execution.rolledBackFiles.push(safePath);
+        } catch {
+          // Best-effort rollback
+        }
+      }
+      if (execution.rolledBackFiles.length > 0) {
+        execution.logs.push(
+          `[rollback] Restored ${execution.rolledBackFiles.length} file(s) modified by write_file/edit_file (note: run_command side effects are not rolled back).`,
+        );
+      }
+    };
+
+    const { url: workerUrl, isTs } = resolveWorkerEntry();
+    const workerDir = dirname(fileURLToPath(workerUrl));
+    // Note: Node --permission is enabled for compiled dist/code-mode-worker.js to restrict direct fs access
+    // (tsx's TS loader requires fs hooks during `pnpm test`, so strong isolation in production relies on
+    // compiled dist/ + Docker/OS boundaries).
+    const worker = new Worker(workerUrl, {
+      ...(isTs ? {} : { execArgv: ["--permission", `--allow-fs-read=${workerDir}`] }),
+      workerData: {
+        code,
+        allowFetch: this.allowFetch,
+        executionId: execution.id,
+      },
+      resourceLimits: {
+        maxOldGenerationSizeMb: this.memoryLimitMb,
+      },
+    });
+
+    let aborted = false;
+    let abortReason = "Execution cancelled.";
+    let forceKillTimer: NodeJS.Timeout | undefined;
+    let callCount = 0;
+    let batchCheckpointId: number | null | undefined;
+
+    const triggerAbort = (reason: string) => {
+      if (aborted) return;
+      aborted = true;
+      abortReason = reason;
+      try {
+        worker.postMessage({ type: "abort", reason });
+      } catch {
+        // ignore if worker already exited
+      }
+      forceKillTimer = setTimeout(() => {
+        void worker.terminate();
+      }, 1_000);
+      forceKillTimer.unref();
+    };
+    execution.abort = triggerAbort;
+
+    const scriptTimeout = setTimeout(() => {
+      triggerAbort(`Code Mode script exceeded ${Math.round(this.timeoutMs / 1000)}s limit.`);
+    }, this.timeoutMs);
 
     const pushLog = (prefix: string, items: unknown[]) => {
       if (execution.logs.length >= 200) return;
       const formatted = items
         .map((item) => (typeof item === "string" ? item : safeStringify(item)))
         .join(" ");
-      execution.logs.push(prefix ? `[${prefix}] ${formatted}` : formatted);
+      const redacted = redactSecrets(formatted);
+      execution.logs.push(prefix ? `[${prefix}] ${redacted}` : redacted);
     };
 
-    const toolsObj = Object.freeze({
-      read_file: makeToolWrapper("read_file"),
-      write_file: makeToolWrapper("write_file"),
-      edit_file: makeToolWrapper("edit_file"),
-      run_command: makeToolWrapper("run_command"),
-      manage_task: makeToolWrapper("manage_task"),
-    });
-
-    const sleep = (ms: number) =>
-      new Promise<void>((resolveSleep, rejectSleep) => {
-        if (signal.aborted) {
-          rejectSleep(new Error("Execution cancelled."));
-          return;
-        }
-        const t = setTimeout(() => {
-          signal.removeEventListener("abort", onAbort);
-          resolveSleep();
-        }, Math.max(0, Number(ms) || 0));
-        const onAbort = () => {
-          clearTimeout(t);
-          rejectSleep(new Error("Execution cancelled."));
-        };
-        signal.addEventListener("abort", onAbort, { once: true });
-      });
-
     try {
-      const context = vm.createContext({
-        tools: toolsObj,
-        ...toolsObj,
-        console: Object.freeze({
-          log: (...a: unknown[]) => pushLog("", a),
-          info: (...a: unknown[]) => pushLog("info", a),
-          warn: (...a: unknown[]) => pushLog("warn", a),
-          error: (...a: unknown[]) => pushLog("error", a),
-        }),
-        sleep,
-        fetch,
-        Buffer,
-        URL,
-        URLSearchParams,
-        TextEncoder,
-        TextDecoder,
-        AbortSignal: signal,
+      await new Promise<void>((resolveRun) => {
+        let finished = false;
+        const finishRun = () => {
+          if (finished) return;
+          finished = true;
+          resolveRun();
+        };
+
+        worker.on("message", (msg: unknown) => {
+          if (!msg || typeof msg !== "object") return;
+          const payload = msg as Record<string, unknown>;
+
+          if (payload.type === "log" && Array.isArray(payload.items)) {
+            pushLog(typeof payload.prefix === "string" ? payload.prefix : "", payload.items);
+            return;
+          }
+
+          if (payload.type === "tool_call" && typeof payload.id === "number" && typeof payload.tool === "string") {
+            const callId = payload.id;
+            const toolName = payload.tool;
+            const toolArgs = (payload.args && typeof payload.args === "object"
+              ? payload.args
+              : {}) as Record<string, unknown>;
+
+            void (async () => {
+              if (aborted) {
+                worker.postMessage({ type: "tool_result", id: callId, ok: false, error: abortReason });
+                return;
+              }
+              callCount += 1;
+              if (callCount > MAX_CALLS_PER_SCRIPT) {
+                worker.postMessage({
+                  type: "tool_result",
+                  id: callId,
+                  ok: false,
+                  error: `Code Mode script exceeded limit of ${MAX_CALLS_PER_SCRIPT} tool calls.`,
+                });
+                return;
+              }
+
+              const t0 = Date.now();
+              try {
+                if (toolName === "glob" || toolName === "grep" || toolName === "tree") {
+                  const sessionWorkspace = this.bridge.getWorkspace(execution.mcpSessionId);
+                  const policy = this.bridge.getPathGuardPolicy(execution.mcpSessionId) ?? {
+                    workspace: sessionWorkspace,
+                    allowedRoots: [sessionWorkspace],
+                    deniedPaths: [],
+                  };
+                  const searchRes = toolName === "glob"
+                    ? executeCodeModeGlob(toolArgs, policy)
+                    : toolName === "grep"
+                      ? executeCodeModeGrep(toolArgs, policy)
+                      : executeCodeModeTree(toolArgs, policy);
+                  const durationMs = Date.now() - t0;
+                  execution.calls.push({ tool: toolName, durationMs, isError: false });
+                  worker.postMessage({ type: "tool_result", id: callId, ok: true, result: searchRes });
+                  return;
+                }
+
+                if (
+                  !execution.dryRun
+                  && batchCheckpointId === undefined
+                  && (toolName === "write_file" || toolName === "edit_file" || (toolName === "multi_edit" && toolArgs.DryRun !== true) || (toolName === "apply_edits" && toolArgs.dryRun !== true))
+                ) {
+                  const ckptStore = this.bridge.getCheckpointStore();
+                  if (ckptStore) {
+                    try {
+                      const meta = ckptStore.captureCheckpoint({
+                        mcpSessionId: execution.mcpSessionId,
+                        workspaceRoot: this.bridge.getWorkspace(execution.mcpSessionId),
+                        summary: `Code Mode execute (${execution.id.slice(0, 8)})`,
+                      });
+                      batchCheckpointId = meta.id;
+                    } catch {
+                      batchCheckpointId = null;
+                    }
+                  } else {
+                    batchCheckpointId = null;
+                  }
+                }
+                const res = await this.bridge.callTool(execution.mcpSessionId, toolName, toolArgs, {
+                  onBeforeWrite: (committedPath) => captureRollbackSnapshot(committedPath),
+                  checkpointId: batchCheckpointId,
+                });
+                const durationMs = Date.now() - t0;
+                const text = redactSecrets(
+                  res.content
+                    .map((c) => (c.type === "text" ? c.text : ""))
+                    .filter(Boolean)
+                    .join("\n"),
+                );
+                execution.calls.push({
+                  tool: toolName,
+                  durationMs,
+                  isError: Boolean(res.isError),
+                });
+                if (res.isError) {
+                  worker.postMessage({ type: "tool_result", id: callId, ok: false, error: `${toolName} failed: ${text}` });
+                } else {
+                  worker.postMessage({
+                    type: "tool_result",
+                    id: callId,
+                    ok: true,
+                    result: { text, isError: false, content: res.content },
+                  });
+                }
+              } catch (err) {
+                const durationMs = Date.now() - t0;
+                execution.calls.push({ tool: toolName, durationMs, isError: true });
+                worker.postMessage({
+                  type: "tool_result",
+                  id: callId,
+                  ok: false,
+                  error: redactSecrets(err instanceof Error ? err.message : String(err)),
+                });
+              }
+            })();
+            return;
+          }
+
+          if (payload.type === "done") {
+            if (aborted) {
+              execution.status = "cancelled";
+              execution.error = abortReason;
+            } else {
+              execution.status = "completed";
+              execution.result = normalizeSerializable(payload.result);
+            }
+            finishRun();
+            return;
+          }
+
+          if (payload.type === "error") {
+            if (aborted || payload.cancelled === true) {
+              execution.status = "cancelled";
+              execution.error = abortReason;
+            } else {
+              execution.status = "failed";
+              execution.error = redactSecrets(
+                typeof payload.error === "string" ? payload.error : "Worker execution failed.",
+              );
+            }
+            finishRun();
+          }
+        });
+
+        worker.on("error", (err: unknown) => {
+          if (aborted) {
+            execution.status = "cancelled";
+            execution.error = abortReason;
+          } else {
+            execution.status = "failed";
+            execution.error = redactSecrets(err instanceof Error ? err.message : String(err));
+          }
+          finishRun();
+        });
+
+        worker.on("exit", (code) => {
+          if (!finished) {
+            if (aborted) {
+              execution.status = "cancelled";
+              execution.error = abortReason;
+            } else if (code !== 0) {
+              execution.status = "failed";
+              execution.error = `Code Mode worker exited unexpectedly with code ${code}.`;
+            } else {
+              execution.status = "completed";
+            }
+            finishRun();
+          }
+        });
       });
 
-      const wrappedSource = `(async () => {\n${code}\n})()`;
-      const script = new vm.Script(wrappedSource, { filename: `codemode-${execution.id.slice(0, 8)}.js` });
-      const returned = await (script.runInContext(context) as Promise<unknown>);
-      if (signal.aborted) {
-        execution.status = "cancelled";
-        execution.error = signal.reason instanceof Error ? signal.reason.message : "Execution cancelled.";
-      } else {
-        execution.status = "completed";
-        execution.result = normalizeSerializable(returned);
-      }
-    } catch (error) {
-      if (signal.aborted) {
-        execution.status = "cancelled";
-        execution.error = signal.reason instanceof Error ? signal.reason.message : "Execution cancelled.";
-      } else {
-        execution.status = "failed";
-        execution.error = error instanceof Error ? error.message : String(error);
+      if (execution.dryRun || execution.status !== "completed") {
+        await restoreRollbackSnapshots();
       }
     } finally {
       clearTimeout(scriptTimeout);
+      if (forceKillTimer) clearTimeout(forceKillTimer);
+      void worker.terminate();
       for (const w of [...execution.waiters]) w();
       execution.cleanupTimer = setTimeout(() => {
         this.executions.delete(execution.id);
@@ -368,17 +609,17 @@ export class CodeModeManager {
   }
 }
 
-function clampYieldMs(raw: unknown, maxHoldMs: number): number {
-  if (typeof raw !== "number" || !Number.isFinite(raw)) return maxHoldMs;
-  return Math.max(500, Math.min(Math.trunc(raw), maxHoldMs));
+function clampYieldMs(raw: unknown, maxMs: number): number {
+  const n = typeof raw === "number" && Number.isFinite(raw) ? raw : maxMs;
+  return Math.max(500, Math.min(maxMs, Math.round(n)));
 }
 
 function normalizeSerializable(value: unknown): unknown {
   if (value === undefined) return undefined;
   try {
-    return JSON.parse(JSON.stringify(value)) as unknown;
+    return JSON.parse(redactSecrets(JSON.stringify(value)));
   } catch {
-    return String(value);
+    return redactSecrets(String(value));
   }
 }
 
@@ -391,16 +632,15 @@ function safeStringify(value: unknown): string {
 }
 
 function snapshotToResult(snap: CodeExecutionSnapshot): BridgeToolCallResult {
-  const isError = snap.status === "failed";
   return {
-    content: [{ type: "text", text: JSON.stringify(snap, null, 2) }],
-    ...(isError ? { isError: true } : {}),
+    content: [{ type: "text", text: redactSecrets(JSON.stringify(snap, null, 2)) }],
+    ...(snap.status === "failed" || snap.status === "cancelled" ? { isError: true } : {}),
   };
 }
 
 function errorResult(message: string): BridgeToolCallResult {
   return {
-    content: [{ type: "text", text: message }],
+    content: [{ type: "text", text: redactSecrets(message) }],
     isError: true,
   };
 }

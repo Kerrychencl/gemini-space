@@ -4,3 +4,9 @@ releases/
 .devspace-dev/
 .env
 *.log
+data/
+workspace/
+.pnpm-store/
+docker-compose.yml
+restart.bat
+restart.ps1

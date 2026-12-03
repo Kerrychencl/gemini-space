@@ -1,4 +1,4 @@
-import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync, statSync, watch, type FSWatcher } from "node:fs";
 import { homedir } from "node:os";
 import { basename, join, resolve } from "node:path";
 import { expandHomePath } from "./path-utils.js";
@@ -17,24 +17,26 @@ export interface SkillsDiscoveryConfig {
 const MAX_DESCRIPTION_CHARS = 160;
 const MAX_SKILLS_PROMPT_CHARS = 4_500;
 
-export function discoverLocalSkills(config: SkillsDiscoveryConfig): DiscoveredSkill[] {
-  if (!config.enabled) return [];
-
+export function resolveSkillCandidateRoots(config: SkillsDiscoveryConfig): string[] {
   const home = homedir();
-  const candidates = [
+  const raw = [
     ...config.paths.map((p) => resolve(expandHomePath(p))),
     join(home, ".agents", "skills"),
     join(home, ".claude", "skills"),
     join(home, ".codex", "skills"),
     join(home, ".devspace", "skills"),
   ];
+  return Array.from(new Set(raw));
+}
 
-  const visitedDirs = new Set<string>();
+export function discoverLocalSkills(config: SkillsDiscoveryConfig): DiscoveredSkill[] {
+  if (!config.enabled) return [];
+
+  const candidates = resolveSkillCandidateRoots(config);
   const skillsByName = new Map<string, DiscoveredSkill>();
 
   for (const root of candidates) {
-    if (!existsSync(root) || visitedDirs.has(root)) continue;
-    visitedDirs.add(root);
+    if (!existsSync(root)) continue;
 
     let entries: string[];
     try {
@@ -69,11 +71,125 @@ export function discoverLocalSkills(config: SkillsDiscoveryConfig): DiscoveredSk
   return [...skillsByName.values()];
 }
 
+export class SkillRegistry {
+  private skills: DiscoveredSkill[] = [];
+  private fingerprint = "";
+  private readonly watchers = new Map<string, FSWatcher>();
+  private debounceTimer: NodeJS.Timeout | undefined;
+  private closed = false;
+
+  constructor(private readonly config: SkillsDiscoveryConfig) {
+    this.refresh();
+    this.syncWatchers();
+  }
+
+  getSkills(): DiscoveredSkill[] {
+    if (!this.config.enabled) return [];
+    const currentFp = this.computeFingerprint();
+    if (currentFp !== this.fingerprint) {
+      this.refresh(currentFp);
+      this.syncWatchers();
+    }
+    return this.skills;
+  }
+
+  getInstructionsSection(): string {
+    return formatSkillsForInstructions(this.getSkills());
+  }
+
+  close(): void {
+    this.closed = true;
+    if (this.debounceTimer) {
+      clearTimeout(this.debounceTimer);
+      this.debounceTimer = undefined;
+    }
+    for (const watcher of this.watchers.values()) {
+      try {
+        watcher.close();
+      } catch {
+        // ignore
+      }
+    }
+    this.watchers.clear();
+  }
+
+  private computeFingerprint(): string {
+    if (!this.config.enabled) return "disabled";
+    const roots = resolveSkillCandidateRoots(this.config);
+    const parts: string[] = [];
+
+    for (const root of roots) {
+      try {
+        const st = statSync(root);
+        parts.push(`R:${root}:${st.mtimeMs}`);
+        const entries = readdirSync(root).sort();
+        for (const entry of entries) {
+          if (entry.startsWith(".")) continue;
+          const skillFile = join(root, entry, "SKILL.md");
+          try {
+            const fst = statSync(skillFile);
+            if (fst.isFile()) {
+              parts.push(`F:${skillFile}:${fst.mtimeMs}:${fst.size}`);
+            }
+          } catch {
+            // missing SKILL.md
+          }
+        }
+      } catch {
+        parts.push(`R:${root}:missing`);
+      }
+    }
+    return parts.join("|");
+  }
+
+  private refresh(knownFingerprint?: string): void {
+    this.skills = discoverLocalSkills(this.config);
+    this.fingerprint = knownFingerprint ?? this.computeFingerprint();
+  }
+
+  private scheduleRefresh(): void {
+    if (this.closed) return;
+    if (this.debounceTimer) clearTimeout(this.debounceTimer);
+    this.debounceTimer = setTimeout(() => {
+      this.debounceTimer = undefined;
+      if (this.closed) return;
+      this.refresh();
+      this.syncWatchers();
+    }, 300);
+    this.debounceTimer.unref();
+  }
+
+  private syncWatchers(): void {
+    if (this.closed || !this.config.enabled) return;
+    const roots = resolveSkillCandidateRoots(this.config);
+    for (const root of roots) {
+      if (this.watchers.has(root) || !existsSync(root)) continue;
+      try {
+        const watcher = watch(root, { persistent: false }, () => {
+          this.scheduleRefresh();
+        });
+        watcher.unref?.();
+        watcher.on("error", () => {
+          this.watchers.delete(root);
+          try {
+            watcher.close();
+          } catch {
+            // ignore
+          }
+        });
+        this.watchers.set(root, watcher);
+      } catch {
+        // Ignore watch errors on unsupported filesystems or non-existent dirs
+      }
+    }
+  }
+}
+
 export function formatSkillsForInstructions(skills: readonly DiscoveredSkill[]): string {
   if (skills.length === 0) return "";
 
   const lines: string[] = [
-    "Available local skills on this Mac (when a task matches a skill, read its SKILL.md with read_file first):",
+    "Available local skills (when a task matches a skill, read its SKILL.md with read_file first):",
   ];
   let totalChars = lines[0]!.length;
 

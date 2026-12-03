@@ -4,7 +4,22 @@ import { join, resolve } from "node:path";
 import type { LoggingConfig } from "./logger.js";
 import type { OAuthConfig } from "./oauth-provider.js";
 import { expandHomePath } from "./path-utils.js";
+import { resolveSkillCandidateRoots } from "./skills.js";
 import { loadDevspaceFiles } from "./user-config.js";
+
+export interface VisionApiConfig {
+  enabled: boolean;
+  endpoint: string;
+  apiKeyEnv: string;
+  apiKey: string;
+  model: string;
+}
+
+export interface MultimodalConfig {
+  ocrEnabled: boolean;
+  previewTtlSeconds: number;
+  visionApi: VisionApiConfig;
+}
 
 export interface AgyBridgeConfig {
   bin: string;
@@ -17,6 +32,56 @@ export interface AgyBridgeConfig {
   maxTurnsPerSession: number;
   sessionIdleTtlMs: number;
   exposedTools: string[];
+  multimodalMode?: "text_fallback" | "raw";
+  multimodal?: MultimodalConfig;
+}
+
+export interface HitlConfig {
+  enabled: boolean;
+  approvalTtlSeconds: number;
+  protectedBranches: string[];
+  dangerousCommandPatterns: string[];
+  protectedWritePaths: string[];
+}
+
+export interface ShellSandboxConfig {
+  uid?: number;
+  gid?: number;
+  homeDir?: string;
+  windowsAllowedExecutables: string[];
+}
+
+export interface DiagnosticProfileConfig {
+  command: string[];
+  parser: "tsc" | "ruff" | "pytest" | "eslint" | "generic";
+  cwd?: string;
+}
+
+export interface DiagnosticsConfig {
+  enabled: boolean;
+  timeoutMs: number;
+  maxIssues: number;
+  profiles: Record<string, DiagnosticProfileConfig>;
+}
+
+export interface WorkspaceProfileConfig {
+  path: string;
+  allowedRoots: string[];
+}
+
+export interface SecurityConfig {
+  allowedRoots: string[];
+  readOnlyAllowedRoots?: string[];
+  deniedPaths: string[];
+  hitl: HitlConfig;
+  shellSandbox?: ShellSandboxConfig;
+}
+
+export interface CodeModeConfig {
+  enabled: boolean;
+  allowFetch: boolean;
+  memoryLimitMb: number;
+  timeoutMs: number;
 }
 
 export interface ServerConfig {
@@ -30,7 +95,10 @@ export interface ServerConfig {
   publicBaseUrl: string;
   agy: AgyBridgeConfig;
   skills: { enabled: boolean; paths: string[] };
-  codeMode: { enabled: boolean };
+  codeMode: CodeModeConfig;
+  security: SecurityConfig;
+  diagnostics?: DiagnosticsConfig;
+  workspaces?: Record<string, WorkspaceProfileConfig>;
   ui: { enabled: boolean };
   activity: { enabled: boolean; maxCalls: number };
   logging: LoggingConfig;
@@ -47,14 +115,18 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): ServerConfig {
   const files = loadDevspaceFiles(env);
   const stored = files.config;
   const stateDir = resolve(expandHomePath(stored.storage.stateDir));
-  const host = stored.server.host;
+  const host = env.DEVSPACE_HOST ?? stored.server.host;
   const port = stored.server.port;
   const listenPortOverride = env.DEVSPACE_LISTEN_PORT ?? env.SYNREX_CORE_LISTEN_PORT;
   const listenPort = listenPortOverride !== undefined ? parseListenPort(listenPortOverride) : port;
 
   const publicBaseUrl = parsePublicBaseUrl(
-    stored.server.publicBaseUrl ?? localPublicBaseUrl(host, port),
+    env.DEVSPACE_PUBLIC_BASE_URL ?? stored.server.publicBaseUrl ?? localPublicBaseUrl(host, port),
   );
+
+  const envAllowedHosts = env.DEVSPACE_ALLOWED_HOSTS
+    ? env.DEVSPACE_ALLOWED_HOSTS.split(",").map((s) => s.trim()).filter(Boolean)
+    : [];
 
   const derivedAllowedHosts = [
     "localhost",
@@ -63,6 +135,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): ServerConfig {
     host,
     new URL(publicBaseUrl).hostname,
     ...stored.server.allowedHosts,
+    ...envAllowedHosts,
   ];
 
   const workspace = resolve(
@@ -107,6 +180,19 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): ServerConfig {
       exposedTools: env.DEVSPACE_AGY_TOOLS
         ? env.DEVSPACE_AGY_TOOLS.split(",").map((s) => s.trim()).filter(Boolean)
         : stored.agy.exposedTools,
+      multimodalMode: stored.agy.multimodalMode,
+      multimodal: {
+        ocrEnabled: stored.agy.multimodal.ocrEnabled,
+        previewTtlSeconds: stored.agy.multimodal.previewTtlSeconds,
+        visionApi: {
+          enabled: stored.agy.multimodal.visionApi.enabled,
+          endpoint: stored.agy.multimodal.visionApi.endpoint,
+          apiKeyEnv: stored.agy.multimodal.visionApi.apiKeyEnv,
+          apiKey: (stored.agy.multimodal.visionApi.apiKeyEnv && env[stored.agy.multimodal.visionApi.apiKeyEnv]?.trim())
+            || stored.agy.multimodal.visionApi.apiKey,
+          model: stored.agy.multimodal.visionApi.model,
+        },
+      },
     },
     skills: {
       enabled: stored.skills.enabled,
@@ -118,7 +204,58 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): ServerConfig {
         : env.DEVSPACE_CODE_MODE === "1"
           ? true
           : stored.codeMode.enabled,
+      allowFetch: stored.codeMode.allowFetch,
+      memoryLimitMb: stored.codeMode.memoryLimitMb,
+      timeoutMs: stored.codeMode.timeoutMs,
     },
+    security: {
+      allowedRoots: Array.from(
+        new Set([
+          workspace,
+          ...stored.security.allowedRoots.map((p) => resolve(expandHomePath(p))),
+        ]),
+      ),
+      readOnlyAllowedRoots: stored.skills.enabled
+        ? resolveSkillCandidateRoots(stored.skills)
+        : [],
+      deniedPaths: Array.from(
+        new Set([
+          ...stored.security.deniedPaths,
+          files.authPath,
+          join(stateDir, "devspace.sqlite"),
+          join(stateDir, "devspace.sqlite-wal"),
+          join(stateDir, "devspace.sqlite-shm"),
+        ]),
+      ),
+      hitl: {
+        enabled: stored.security.hitl.enabled,
+        approvalTtlSeconds: stored.security.hitl.approvalTtlSeconds,
+        protectedBranches: stored.security.hitl.protectedBranches,
+        dangerousCommandPatterns: stored.security.hitl.dangerousCommandPatterns,
+        protectedWritePaths: stored.security.hitl.protectedWritePaths,
+      },
+      shellSandbox: {
+        uid: parseOptionalPositiveInt(env.DEVSPACE_SHELL_UID) ?? stored.security.shellSandbox.uid,
+        gid: parseOptionalPositiveInt(env.DEVSPACE_SHELL_GID) ?? stored.security.shellSandbox.gid,
+        homeDir: env.DEVSPACE_SHELL_HOME?.trim() || stored.security.shellSandbox.homeDir,
+        windowsAllowedExecutables: stored.security.shellSandbox.windowsAllowedExecutables,
+      },
+    },
+    diagnostics: {
+      enabled: stored.diagnostics.enabled,
+      timeoutMs: Math.min(stored.diagnostics.timeoutMs, stored.agy.holdMs),
+      maxIssues: stored.diagnostics.maxIssues,
+      profiles: stored.diagnostics.profiles,
+    },
+    workspaces: Object.fromEntries(
+      Object.entries(stored.agy.workspaces ?? {}).map(([name, ws]) => [
+        name,
+        {
+          path: resolve(expandHomePath(ws.path)),
+          allowedRoots: (ws.allowedRoots ?? []).map((r) => resolve(expandHomePath(r))),
+        },
+      ]),
+    ),
     ui: {
       enabled: stored.ui.enabled,
     },
@@ -171,4 +308,13 @@ function localPublicBaseUrl(host: string, port: number): string {
     ? `[${publicHost}]`
     : publicHost;
   return `http://${formattedHost}:${port}`;
+}
+
+function parseOptionalPositiveInt(raw: string | undefined): number | undefined {
+  if (!raw || !raw.trim()) return undefined;
+  const parsed = Number(raw.trim());
+  if (!Number.isInteger(parsed) || parsed < 1) {
+    throw new Error(`Invalid positive integer value: "${raw}"`);
+  }
+  return parsed;
 }

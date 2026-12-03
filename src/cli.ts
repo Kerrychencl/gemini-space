@@ -179,7 +179,14 @@ function runConfigCommand(args: string[]): void {
   const files = loadDevspaceFiles();
   if (!sub || sub === "show" || sub === "path") {
     console.log(files.configPath);
-    console.log(JSON.stringify(files.config, null, 2));
+    const cloned = structuredClone(files.config) as Record<string, unknown>;
+    const agyCfg = cloned.agy as Record<string, unknown> | undefined;
+    const mmCfg = agyCfg?.multimodal as Record<string, unknown> | undefined;
+    const visionCfg = mmCfg?.visionApi as Record<string, unknown> | undefined;
+    if (visionCfg && typeof visionCfg.apiKey === "string" && visionCfg.apiKey.length > 0) {
+      visionCfg.apiKey = "[REDACTED:API_KEY]";
+    }
+    console.log(JSON.stringify(cloned, null, 2));
     return;
   }
   if (sub === "set" && key && rawVal !== undefined) {

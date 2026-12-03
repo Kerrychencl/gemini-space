@@ -1,0 +1,447 @@
+import { resolve } from "node:path";
+import type { BridgeToolCallResult, ExposedMcpTool } from "./agy-bridge.js";
+import { runApplyEdits, type ApplyEditsInput } from "./agy-fast/tools/apply-edits.js";
+import { runBatchSearch, type BatchSearchInput } from "./agy-fast/tools/batch-search.js";
+import {
+  runQuickOutline,
+  runReadSlices,
+  type QuickOutlineInput,
+  type ReadSlicesInput,
+} from "./agy-fast/tools/read-slices.js";
+import { runChecks, type RunChecksInput } from "./agy-fast/tools/run-checks.js";
+import { MCP_CALL_BUDGET_SEC, runWithFastExecSandbox } from "./agy-fast/utils/exec-utils.js";
+import { runWithFastFsSecurity } from "./agy-fast/utils/fs-utils.js";
+import type { CheckpointStore } from "./checkpoint-store.js";
+import type { ShellSandboxConfig } from "./config.js";
+import type { HitlGate } from "./hitl-gate.js";
+import { cleanGeminiToolSchema } from "./schema-clean.js";
+import { redactSecrets, resolveSafePath, type PathGuardPolicy } from "./security.js";
+import type { SnapshotStore } from "./snapshot-store.js";
+
+export const FAST_TOOL_NAMES = [
+  "batch_search",
+  "apply_edits",
+  "read_slices",
+  "quick_outline",
+  "run_checks",
+] as const;
+
+export type FastToolName = (typeof FAST_TOOL_NAMES)[number];
+
+interface RawFastDefinition {
+  name: FastToolName;
+  description: string;
+  inputSchema: Record<string, unknown>;
+}
+
+const CWD_PROP = {
+  type: "string",
+  description: "Optional workspace directory (defaults to the active session workspace).",
+};
+
+const WORKSPACE_PROP = {
+  type: "string",
+  minLength: 1,
+  description: "Optional named workspace key from config for this call (isolated from other sessions).",
+};
+
+const DEFINITIONS: RawFastDefinition[] = [
+  {
+    name: "batch_search",
+    description:
+      "Parallel search in one call: literal text, regex, fuzzy paths, glob (*/{a,b}, no |), read-only git. path rel/abs file/dir; glob filters text/regex; fileType lang/ext (text/regex/fuzzy). multiline spans lines (dot too); count/file=lines or multiline occurrences. Defaults: outputMode=content, caseSensitive=true, contextLines=0, maxResults=40, maxChars=8500 (8800B UTF-8 max); glob sortBy=path (mtime newest).",
+    inputSchema: {
+      type: "object",
+      properties: {
+        cwd: CWD_PROP,
+        Workspace: WORKSPACE_PROP,
+        queries: {
+          type: "array",
+          minItems: 1,
+          maxItems: 20,
+          items: {
+            type: "object",
+            properties: {
+              type: { type: "string", enum: ["text", "regex", "glob", "fuzzy", "git"] },
+              pattern: { type: "string" },
+              path: { type: "string" },
+              glob: { type: "string" },
+              multiline: { type: "boolean" },
+              outputMode: { type: "string", enum: ["content", "files_with_matches", "count"] },
+              fileType: { type: "string" },
+              sortBy: { type: "string", enum: ["path", "mtime"] },
+              caseSensitive: { type: "boolean" },
+              contextLines: { type: "integer", minimum: 0, maximum: 5 },
+              maxResults: { type: "integer", minimum: 1, maximum: 200 },
+            },
+            required: ["type", "pattern"],
+          },
+        },
+        maxChars: { type: "integer", minimum: 500, maximum: 8800 },
+      },
+      required: ["queries"],
+    },
+  },
+  {
+    name: "apply_edits",
+    description: `Atomic multi-file edits. Exact target in 1-based window (all if replaceAll). Nonempty hunks XOR full-file create. overwrite allows replacing via create. bestEffort writes valid files atomically per file, gives closest lines, skips verify on failure. dryRun=true validates only. verify runs a shell command in cwd after writes (max ${MCP_CALL_BUDGET_SEC}s). Automatically captures checkpoints and snapshots for /web/ Diff & Batch Undo.`,
+    inputSchema: {
+      type: "object",
+      properties: {
+        cwd: CWD_PROP,
+        Workspace: WORKSPACE_PROP,
+        edits: {
+          type: "array",
+          minItems: 1,
+          maxItems: 50,
+          items: {
+            type: "object",
+            properties: {
+              path: { type: "string" },
+              hunks: {
+                type: "array",
+                items: {
+                  type: "object",
+                  properties: {
+                    target: { type: "string" },
+                    replacement: { type: "string" },
+                    startLine: { type: "integer", minimum: 1 },
+                    endLine: { type: "integer", minimum: 1 },
+                    replaceAll: { type: "boolean" },
+                  },
+                  required: ["target", "replacement"],
+                },
+              },
+              create: { type: "string" },
+              overwrite: { type: "boolean" },
+            },
+            required: ["path"],
+          },
+        },
+        dryRun: { type: "boolean" },
+        bestEffort: { type: "boolean" },
+        verify: { type: "string" },
+        verifyTimeoutSec: { type: "integer", minimum: 1, maximum: MCP_CALL_BUDGET_SEC },
+        maxVerifyChars: { type: "integer", minimum: 300, maximum: 7500 },
+      },
+      required: ["edits"],
+    },
+  },
+  {
+    name: "read_slices",
+    description:
+      "Batch symbol outlines (TS/JS/HTML/Vue/Svelte/CSS/Py/GDScript/Go/Rust/Java/MD/JSON/YAML; max 40 files) plus small <=120-line slices. For >150 known lines, prefer parallel read_file(StartLine, EndLine). slices: 1-based inclusive [start,end]; lineRanges: 'path:start-end,s2-e2'. maxChars default 8500; 8800 UTF-8 bytes total.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        cwd: CWD_PROP,
+        Workspace: WORKSPACE_PROP,
+        outlines: { type: "array", maxItems: 40, items: { type: "string" } },
+        slices: {
+          type: "array",
+          maxItems: 30,
+          items: {
+            type: "object",
+            properties: {
+              path: { type: "string" },
+              ranges: {
+                type: "array",
+                minItems: 1,
+                items: { type: "array", minItems: 2, maxItems: 2, items: { type: "integer", minimum: 1 } },
+              },
+            },
+            required: ["path", "ranges"],
+          },
+        },
+        lineRanges: { type: "array", maxItems: 30, items: { type: "string" } },
+        maxChars: { type: "integer", minimum: 1000, maximum: 8800 },
+      },
+    },
+  },
+  {
+    name: "quick_outline",
+    description:
+      "Symbol/section line-range outlines for large files (TS/JS/HTML/Vue/Svelte/CSS/Py/GDScript/Go/Rust/Java/MD/JSON/YAML; max 40) before ranged read_file(StartLine, EndLine). maxChars default 8500; 8800 UTF-8 bytes total.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        cwd: CWD_PROP,
+        Workspace: WORKSPACE_PROP,
+        paths: { type: "array", minItems: 1, maxItems: 40, items: { type: "string" } },
+        maxChars: { type: "integer", minimum: 1000, maximum: 8800 },
+      },
+      required: ["paths"],
+    },
+  },
+  {
+    name: "run_checks",
+    description: `Run >=2 independent non-interactive shell commands concurrently (typecheck, lint, tests) inside the sandbox. outputMode 'compact' (default) hides passing logs, keeps failures; 'full' keeps passing stdout. concurrency default 4. Shared ${MCP_CALL_BUDGET_SEC}s budget per call; commands that cannot start in time are marked not run. command.cwd overrides cwd; name is a label. maxChars default 8000; 8800 UTF-8 bytes total.`,
+    inputSchema: {
+      type: "object",
+      properties: {
+        cwd: CWD_PROP,
+        Workspace: WORKSPACE_PROP,
+        commands: {
+          type: "array",
+          minItems: 1,
+          maxItems: 12,
+          items: {
+            type: "object",
+            properties: {
+              name: { type: "string" },
+              command: { type: "string" },
+              cwd: { type: "string" },
+              timeoutSec: { type: "integer", minimum: 1, maximum: MCP_CALL_BUDGET_SEC },
+            },
+            required: ["command"],
+          },
+        },
+        concurrency: { type: "integer", minimum: 1, maximum: 8 },
+        timeoutSec: { type: "integer", minimum: 1, maximum: MCP_CALL_BUDGET_SEC },
+        outputMode: { type: "string", enum: ["compact", "full"] },
+        maxChars: { type: "integer", minimum: 500, maximum: 8800 },
+      },
+      required: ["commands"],
+    },
+  },
+];
+
+export function fastToolDefinitions(): ExposedMcpTool[] {
+  return DEFINITIONS.map((d) => ({
+    name: d.name,
+    description: d.description,
+    inputSchema: cleanGeminiToolSchema(d.inputSchema),
+  }));
+}
+
+export function isFastTool(name: string): name is FastToolName {
+  return (FAST_TOOL_NAMES as readonly string[]).includes(name);
+}
+
+export interface FastToolExecutionContext {
+  mcpSessionId: string;
+  workspace: string;
+  holdMs: number;
+  policy?: PathGuardPolicy;
+  sandbox?: ShellSandboxConfig;
+  hitl?: HitlGate;
+  snapshotStore?: SnapshotStore;
+  checkpointStore?: CheckpointStore;
+  checkpointId?: number | null;
+  onBeforeWrite?: (safePath: string) => void;
+  withFileWriteLock: <T>(filePath: string, fn: () => Promise<T>) => Promise<T>;
+}
+
+function guardPath(
+  rawPath: string,
+  baseCwd: string,
+  policy: PathGuardPolicy | undefined,
+  readOnly: boolean,
+): string {
+  if (!policy) return resolve(baseCwd, rawPath);
+  return resolveSafePath(rawPath, { ...policy, workspace: baseCwd }, { allowRelative: true, readOnly });
+}
+
+function parseLineRangeFile(spec: string): string {
+  const m = /^(.+?):(\d+-\d+(?:,\d+-\d+)*)$/.exec(spec.trim());
+  return m ? m[1]! : spec;
+}
+
+async function runWithSortedLocks<T>(
+  paths: readonly string[],
+  withLock: <U>(filePath: string, fn: () => Promise<U>) => Promise<U>,
+  fn: () => Promise<T>,
+): Promise<T> {
+  const uniqueSorted = [...new Set(paths)].sort();
+  const step = async (idx: number): Promise<T> => {
+    if (idx >= uniqueSorted.length) return fn();
+    return withLock(uniqueSorted[idx]!, () => step(idx + 1));
+  };
+  return step(0);
+}
+
+export async function executeFastTool(
+  name: FastToolName,
+  rawArgs: Record<string, unknown>,
+  ctx: FastToolExecutionContext,
+): Promise<BridgeToolCallResult> {
+  const args: Record<string, unknown> = { ...rawArgs };
+  delete args.Workspace;
+
+  const isReadOnlyTool = name === "batch_search" || name === "read_slices" || name === "quick_outline" || name === "run_checks";
+  const requestedCwd = typeof args.cwd === "string" && args.cwd.trim().length > 0 ? args.cwd.trim() : ctx.workspace;
+  const safeCwd = guardPath(requestedCwd, ctx.workspace, ctx.policy, isReadOnlyTool);
+  args.cwd = safeCwd;
+
+  const fsSecCtx = { deniedPaths: ctx.policy?.deniedPaths };
+
+  if (name === "batch_search") {
+    const queries = Array.isArray(args.queries) ? args.queries : [];
+    for (const q of queries) {
+      if (q && typeof q === "object" && typeof (q as { path?: unknown }).path === "string" && (q as { path: string }).path.trim()) {
+        guardPath((q as { path: string }).path, safeCwd, ctx.policy, true);
+      }
+    }
+    const res = await runWithFastExecSandbox(ctx.sandbox, () =>
+      runWithFastFsSecurity(fsSecCtx, () => runBatchSearch(args as unknown as BatchSearchInput)),
+    );
+    return {
+      content: [{ type: "text", text: redactSecrets(res.text) }],
+      ...(res.isError ? { isError: true } : {}),
+    };
+  }
+
+  if (name === "quick_outline") {
+    const paths = Array.isArray(args.paths) ? args.paths : [];
+    for (const p of paths) {
+      if (typeof p === "string" && p.trim()) {
+        guardPath(p, safeCwd, ctx.policy, true);
+      }
+    }
+    const res = await runWithFastFsSecurity(fsSecCtx, () =>
+      runQuickOutline(args as unknown as QuickOutlineInput),
+    );
+    return {
+      content: [{ type: "text", text: redactSecrets(res.text) }],
+      ...(res.isError ? { isError: true } : {}),
+    };
+  }
+
+  if (name === "read_slices") {
+    const outlines = Array.isArray(args.outlines) ? args.outlines : [];
+    for (const p of outlines) {
+      if (typeof p === "string" && p.trim()) guardPath(p, safeCwd, ctx.policy, true);
+    }
+    const slices = Array.isArray(args.slices) ? args.slices : [];
+    for (const s of slices) {
+      if (s && typeof s === "object" && typeof (s as { path?: unknown }).path === "string") {
+        guardPath((s as { path: string }).path, safeCwd, ctx.policy, true);
+      }
+    }
+    const lineRanges = Array.isArray(args.lineRanges) ? args.lineRanges : [];
+    for (const lr of lineRanges) {
+      if (typeof lr === "string" && lr.trim()) {
+        guardPath(parseLineRangeFile(lr), safeCwd, ctx.policy, true);
+      }
+    }
+    const res = await runWithFastFsSecurity(fsSecCtx, () =>
+      runReadSlices(args as unknown as ReadSlicesInput),
+    );
+    return {
+      content: [{ type: "text", text: redactSecrets(res.text) }],
+      ...(res.isError ? { isError: true } : {}),
+    };
+  }
+
+  if (name === "run_checks") {
+    const commands = Array.isArray(args.commands) ? args.commands : [];
+    for (const item of commands) {
+      if (!item || typeof item !== "object") continue;
+      const cmdObj = item as { command?: unknown; cwd?: unknown };
+      const cmdCwd = typeof cmdObj.cwd === "string" && cmdObj.cwd.trim()
+        ? guardPath(cmdObj.cwd, safeCwd, ctx.policy, true)
+        : safeCwd;
+      if (ctx.hitl && typeof cmdObj.command === "string" && cmdObj.command.trim()) {
+        await ctx.hitl.checkOrAwaitApproval({
+          tool: "run_command",
+          targetOrCommand: cmdObj.command,
+          cwd: cmdCwd,
+          contentForFingerprint: cmdObj.command,
+          summary: `run_checks (cwd=${cmdCwd}): ${cmdObj.command}`,
+          holdMs: ctx.holdMs,
+        });
+      }
+    }
+    const res = await runWithFastExecSandbox(ctx.sandbox, () =>
+      runWithFastFsSecurity(fsSecCtx, () => runChecks(args as unknown as RunChecksInput)),
+    );
+    return {
+      content: [{ type: "text", text: redactSecrets(res.text) }],
+      ...(res.isError ? { isError: true } : {}),
+    };
+  }
+
+  // apply_edits
+  const edits = Array.isArray(args.edits) ? args.edits : [];
+  const targetPaths: string[] = [];
+  for (const e of edits) {
+    if (e && typeof e === "object" && typeof (e as { path?: unknown }).path === "string" && (e as { path: string }).path.trim()) {
+      const guarded = guardPath((e as { path: string }).path, safeCwd, ctx.policy, false);
+      targetPaths.push(guarded);
+    }
+  }
+
+  const verifyRaw = args.verify;
+  let verifyCmd: string | undefined;
+  let verifyCwd = safeCwd;
+  if (typeof verifyRaw === "string" && verifyRaw.trim()) {
+    verifyCmd = verifyRaw.trim();
+  } else if (verifyRaw && typeof verifyRaw === "object") {
+    const vObj = verifyRaw as { command?: unknown; cwd?: unknown };
+    if (typeof vObj.command === "string" && vObj.command.trim()) verifyCmd = vObj.command.trim();
+    if (typeof vObj.cwd === "string" && vObj.cwd.trim()) {
+      verifyCwd = guardPath(vObj.cwd, safeCwd, ctx.policy, false);
+    }
+  }
+
+  const isDryRun = args.dryRun === true;
+  if (!isDryRun && ctx.hitl) {
+    for (const target of targetPaths) {
+      await ctx.hitl.checkOrAwaitApproval({
+        tool: "edit_file",
+        targetOrCommand: target,
+        contentForFingerprint: JSON.stringify(edits),
+        summary: `apply_edits ${target} (${edits.length} file entries)`,
+        holdMs: ctx.holdMs,
+      });
+    }
+    if (verifyCmd) {
+      await ctx.hitl.checkOrAwaitApproval({
+        tool: "run_command",
+        targetOrCommand: verifyCmd,
+        cwd: verifyCwd,
+        contentForFingerprint: verifyCmd,
+        summary: `apply_edits verify (cwd=${verifyCwd}): ${verifyCmd}`,
+        holdMs: ctx.holdMs,
+      });
+    }
+  }
+
+  const execApply = () =>
+    runWithFastExecSandbox(ctx.sandbox, () =>
+      runWithFastFsSecurity(fsSecCtx, () => runApplyEdits(args as unknown as ApplyEditsInput)),
+    );
+
+  const res = isDryRun
+    ? await execApply()
+    : await runWithSortedLocks(targetPaths, ctx.withFileWriteLock, async () => {
+        let batchCkptId = ctx.checkpointId ?? null;
+        if (batchCkptId === null && ctx.checkpointStore && targetPaths.length > 0) {
+          try {
+            const meta = ctx.checkpointStore.captureCheckpoint({
+              mcpSessionId: ctx.mcpSessionId,
+              workspaceRoot: safeCwd,
+              summary: `apply_edits (${targetPaths.length} file${targetPaths.length === 1 ? "" : "s"})`,
+            });
+            batchCkptId = meta.id;
+          } catch {
+            batchCkptId = null;
+          }
+        }
+        for (const p of [...new Set(targetPaths)]) {
+          ctx.snapshotStore?.captureBeforeWrite({
+            mcpSessionId: ctx.mcpSessionId,
+            tool: "apply_edits",
+            filePath: p,
+            checkpointId: batchCkptId,
+          });
+          ctx.onBeforeWrite?.(p);
+        }
+        return execApply();
+      });
+
+  return {
+    content: [{ type: "text", text: redactSecrets(res.text) }],
+    ...(res.isError ? { isError: true } : {}),
+  };
+}
