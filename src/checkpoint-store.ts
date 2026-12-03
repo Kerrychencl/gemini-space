@@ -5,6 +5,7 @@ import {
   mkdirSync,
   readdirSync,
   readFileSync,
+  realpathSync,
   rmdirSync,
   statSync,
   unlinkSync,
@@ -135,9 +136,17 @@ function parseNameStatusZ(raw: string): CheckpointDiffFile[] {
   return files;
 }
 
+function realpathOrResolve(targetPath: string): string {
+  try {
+    return realpathSync.native(targetPath);
+  } catch {
+    return resolve(targetPath);
+  }
+}
+
 function pruneEmptyParents(startDir: string, stopRoot: string): void {
-  let curr = resolve(startDir);
-  const root = resolve(stopRoot);
+  let curr = realpathOrResolve(startDir);
+  const root = realpathOrResolve(stopRoot);
   while (curr !== root && isPathInsideRoot(root, curr)) {
     try {
       const entries = readdirSync(curr);
