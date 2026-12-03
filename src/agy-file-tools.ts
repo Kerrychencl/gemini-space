@@ -15,7 +15,7 @@ import { dirname, extname, isAbsolute, normalize } from "node:path";
 import { fileURLToPath } from "node:url";
 import { AgyToolExecutionError, formatAgyTimestamp } from "./agy-tool-schemas.js";
 import type { MultimodalConfig } from "./config.js";
-import { renderMultimodalTextFallback, type ImagePreviewStore } from "./multimodal.js";
+import { renderMultimodalTextFallback } from "./multimodal.js";
 import {
   containsRedactedMarker,
   redactSecrets,
@@ -214,7 +214,6 @@ export interface ReadFileOptions {
   policy?: PathGuardPolicy;
   multimodalMode?: "text_fallback" | "raw";
   multimodal?: MultimodalConfig;
-  previewStore?: ImagePreviewStore;
 }
 
 export function computeContentHash(raw: Buffer): string {
@@ -385,10 +384,7 @@ export async function executeReadFile(
   const mediaMime = sniffMultimodalMime(raw, resolvedPath);
   if (mediaMime) {
     if (options.multimodalMode === "text_fallback") {
-      const fallbackText = await renderMultimodalTextFallback(resolvedPath, mediaMime, raw, {
-        multimodal: options.multimodal,
-        previewStore: options.previewStore,
-      });
+      const fallbackText = await renderMultimodalTextFallback(resolvedPath, mediaMime, raw);
       if (fallbackText !== null) {
         return formatPaginatedTextOutput(
           fallbackText,

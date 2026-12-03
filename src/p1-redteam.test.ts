@@ -16,8 +16,8 @@ import {
   extractDocxText,
   extractXlsxText,
   extractZipEntries,
-  ImagePreviewStore,
   parseImageHeader,
+  renderMultimodalTextFallback,
 } from "./multimodal.js";
 import { SkillRegistry } from "./skills.js";
 
@@ -243,7 +243,7 @@ test("P1-3: anti-ZIP-bomb guard, DOCX/XLSX extraction, PNG header, and /web/prev
   ]);
   assert.match(extractXlsxText(xlsxBuf), /ItemA\t42/);
 
-  // 3. Image header + Preview store SVG rejection + /web/preview/:token auth/headers
+  // 3. Image header + text-only fallback returns clear metadata notice without preview URL
   const tinyPng = Buffer.from(
     "iVBORw0KGgoAAAANSUhEUgAAAAIAAAADCAYAAAC56t6BAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==",
     "base64",
@@ -254,62 +254,15 @@ test("P1-3: anti-ZIP-bomb guard, DOCX/XLSX extraction, PNG header, and /web/prev
   assert.equal(meta.height, 3);
 
   const ws = mkdtempSync(join(tmpdir(), "devspace-p1-prev-"));
-  const stateDir = join(ws, "state");
-  mkdirSync(stateDir, { recursive: true });
   const pngPath = join(ws, "sample.png");
   writeFileSync(pngPath, tinyPng);
 
-  const store = new ImagePreviewStore();
-  assert.equal(store.register(pngPath, "image/svg+xml", 300), null);
-  const token = store.register(pngPath, "image/png", 300)!;
-  assert.ok(token);
-
-  const activity = new ActivityStore(stateDir, 50);
-  const ownerToken = "owner-secret-password-at-least-16";
-  const app = express();
-  app.use(
-    "/web",
-    createActivityWebRouter({
-      ownerToken,
-      activity,
-      previewStore: store,
-      pathGuardPolicy: { workspace: ws, allowedRoots: [ws], deniedPaths: [] },
-      activeMcpSessions: () => 0,
-    }),
-  );
-
-  const server = app.listen(0, "127.0.0.1");
-  await new Promise<void>((r) => server.once("listening", r));
-  const port = (server.address() as AddressInfo).port;
-  const baseUrl = `http://127.0.0.1:${port}`;
-
   try {
-    // Unauthenticated preview must return 401
-    const unauth = await fetch(`${baseUrl}/web/preview/${token}`);
-    assert.equal(unauth.status, 401);
-
-    // Log in to get session cookie
-    const loginResp = await fetch(`${baseUrl}/web/login`, {
-      method: "POST",
-      headers: { "Content-Type": "application/x-www-form-urlencoded" },
-      body: `owner_token=${encodeURIComponent(ownerToken)}`,
-      redirect: "manual",
-    });
-    const setCookie = loginResp.headers.get("set-cookie") ?? "";
-    const cookie = setCookie.split(";")[0]!;
-    assert.ok(cookie.startsWith("devspace_web_session="));
-
-    const authed = await fetch(`${baseUrl}/web/preview/${token}`, {
-      headers: { Cookie: cookie },
-    });
-    assert.equal(authed.status, 200);
-    assert.equal(authed.headers.get("x-content-type-options"), "nosniff");
-    assert.equal(authed.headers.get("cache-control"), "no-store");
-    assert.match(authed.headers.get("content-type") ?? "", /^image\/png/);
+    const fallback = await renderMultimodalTextFallback(pngPath, "image/png", tinyPng);
+    assert.ok(fallback);
+    assert.match(fallback, /format=PNG, dimensions=2x3/);
+    assert.doesNotMatch(fallback, /\/web\/preview\//);
   } finally {
-    server.closeAllConnections?.();
-    await new Promise<void>((r) => server.close(() => r()));
-    activity.close();
     rmSync(ws, { recursive: true, force: true, maxRetries: 5 });
   }
 });

@@ -1,18 +1,17 @@
 import { execFile } from "node:child_process";
-import { randomBytes } from "node:crypto";
-import { readFileSync } from "node:fs";
 import { promisify } from "node:util";
 import { inflateRawSync } from "node:zlib";
-import type { MultimodalConfig } from "./config.js";
 import { redactSecrets } from "./security.js";
 
 const execFileAsync = promisify(execFile);
 
-export const ALLOWED_PREVIEW_MIMES = new Set([
+const IMAGE_MIMES = new Set([
   "image/png",
   "image/jpeg",
   "image/webp",
   "image/gif",
+  "image/bmp",
+  "image/tiff",
 ]);
 
 const MAX_ZIP_ENTRIES = 1_000;
@@ -20,61 +19,6 @@ const MAX_ZIP_ENTRY_BYTES = 10 * 1024 * 1024; // 10 MB per entry
 const MAX_ZIP_TOTAL_BYTES = 20 * 1024 * 1024; // 20 MB total uncompressed
 const CLI_TIMEOUT_MS = 20_000;
 const CLI_MAX_BUFFER = 10 * 1024 * 1024;
-const VISION_TIMEOUT_MS = 30_000;
-const MAX_VISION_IMAGE_BYTES = 10 * 1024 * 1024;
-const MAX_PREVIEW_ENTRIES = 50;
-
-export interface ImagePreviewEntry {
-  path: string;
-  mimeType: string;
-  expiresAt: number;
-}
-
-export class ImagePreviewStore {
-  private readonly entries = new Map<string, ImagePreviewEntry>();
-
-  register(filePath: string, mimeType: string, ttlSeconds = 300): string | null {
-    if (!ALLOWED_PREVIEW_MIMES.has(mimeType)) {
-      return null;
-    }
-    const now = Date.now();
-    this.pruneExpired(now);
-    while (this.entries.size >= MAX_PREVIEW_ENTRIES) {
-      const oldestKey = this.entries.keys().next().value;
-      if (!oldestKey) break;
-      this.entries.delete(oldestKey);
-    }
-    const token = randomBytes(24).toString("base64url");
-    this.entries.set(token, {
-      path: filePath,
-      mimeType,
-      expiresAt: now + Math.max(30, ttlSeconds) * 1000,
-    });
-    return token;
-  }
-
-  resolve(token: string): ImagePreviewEntry | null {
-    const entry = this.entries.get(token);
-    if (!entry) return null;
-    if (entry.expiresAt <= Date.now()) {
-      this.entries.delete(token);
-      return null;
-    }
-    if (!ALLOWED_PREVIEW_MIMES.has(entry.mimeType)) {
-      this.entries.delete(token);
-      return null;
-    }
-    return entry;
-  }
-
-  private pruneExpired(now: number): void {
-    for (const [k, v] of this.entries) {
-      if (v.expiresAt <= now) {
-        this.entries.delete(k);
-      }
-    }
-  }
-}
 
 interface ZipEntryHeader {
   name: string;
@@ -355,81 +299,10 @@ export async function extractPdfTextWithCli(filePath: string): Promise<string> {
   }
 }
 
-async function extractOcrWithTesseract(filePath: string): Promise<string | null> {
-  try {
-    const { stdout } = await execFileAsync("tesseract", [filePath, "stdout"], {
-      encoding: "utf8",
-      timeout: CLI_TIMEOUT_MS,
-      maxBuffer: CLI_MAX_BUFFER,
-      windowsHide: true,
-    });
-    const cleaned = stdout.trim();
-    return cleaned.length > 0 ? cleaned : null;
-  } catch (err) {
-    const code = (err as NodeJS.ErrnoException).code;
-    if (code === "ENOENT") {
-      return null;
-    }
-    return null;
-  }
-}
-
-async function callVisionApiSummary(
-  filePath: string,
-  mimeType: string,
-  config: MultimodalConfig["visionApi"],
-): Promise<string | null> {
-  if (!config.enabled || !config.endpoint || !config.apiKey) return null;
-  const raw = readFileSync(filePath);
-  if (raw.length > MAX_VISION_IMAGE_BYTES) {
-    return `[Vision API skipped: image size ${raw.length} bytes exceeds 10 MB limit]`;
-  }
-
-  const dataUrl = `data:${mimeType};base64,${raw.toString("base64")}`;
-  try {
-    const resp = await fetch(config.endpoint, {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        Authorization: `Bearer ${config.apiKey}`,
-      },
-      body: JSON.stringify({
-        model: config.model || "gpt-4o-mini",
-        messages: [
-          {
-            role: "user",
-            content: [
-              { type: "text", text: "Provide a concise, accurate description and transcribe any visible text in this image." },
-              { type: "image_url", image_url: { url: dataUrl } },
-            ],
-          },
-        ],
-        max_tokens: 600,
-      }),
-      signal: AbortSignal.timeout(VISION_TIMEOUT_MS),
-    });
-    if (!resp.ok) {
-      return `[Vision API error: HTTP ${resp.status}]`;
-    }
-    const json = (await resp.json()) as {
-      choices?: Array<{ message?: { content?: string } }>;
-    };
-    const text = json.choices?.[0]?.message?.content?.trim();
-    return text || null;
-  } catch (err) {
-    const msg = err instanceof Error ? err.message : String(err);
-    return `[Vision API request failed: ${redactSecrets(msg)}]`;
-  }
-}
-
 export async function renderMultimodalTextFallback(
   filePath: string,
   mimeType: string,
   rawBuf: Buffer,
-  options: {
-    multimodal?: MultimodalConfig;
-    previewStore?: ImagePreviewStore;
-  },
 ): Promise<string | null> {
   if (mimeType === "application/pdf") {
     const text = await extractPdfTextWithCli(filePath);
@@ -446,35 +319,12 @@ export async function renderMultimodalTextFallback(
     return redactSecrets(text);
   }
 
-  if (ALLOWED_PREVIEW_MIMES.has(mimeType)) {
+  if (IMAGE_MIMES.has(mimeType)) {
     const meta = parseImageHeader(rawBuf, mimeType);
-    const lines = [
+    return [
       `[Image Metadata: format=${meta.format}${meta.width && meta.height ? `, dimensions=${meta.width}x${meta.height}` : ""}, size=${meta.bytes} bytes]`,
-    ];
-
-    if (options.previewStore) {
-      const ttl = options.multimodal?.previewTtlSeconds ?? 300;
-      const token = options.previewStore.register(filePath, mimeType, ttl);
-      if (token) {
-        lines.push(`Preview URL: /web/preview/${token} (expires in ${ttl}s; requires /web/ owner session)`);
-      }
-    }
-
-    if (options.multimodal?.ocrEnabled !== false) {
-      const ocrText = await extractOcrWithTesseract(filePath);
-      if (ocrText) {
-        lines.push(`--- OCR (tesseract) ---\n${ocrText}`);
-      }
-    }
-
-    if (options.multimodal?.visionApi?.enabled) {
-      const summary = await callVisionApiSummary(filePath, mimeType, options.multimodal.visionApi);
-      if (summary) {
-        lines.push(`--- Vision Summary ---\n${summary}`);
-      }
-    }
-
-    return redactSecrets(lines.join("\n\n"));
+      "Image binary content cannot be rendered in this text-only MCP bridge.",
+    ].join("\n");
   }
 
   return null;

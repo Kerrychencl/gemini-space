@@ -16,7 +16,6 @@ import { CodeModeManager, codeModeToolDefinitions } from "./code-mode.js";
 import { loadConfig, type ServerConfig } from "./config.js";
 import { HitlGate } from "./hitl-gate.js";
 import { logEvent, requestIp, requestPath } from "./logger.js";
-import { ImagePreviewStore } from "./multimodal.js";
 import { SingleUserOAuthProvider } from "./oauth-provider.js";
 import { redactSecrets } from "./security.js";
 import { shutdownHttpServer } from "./server-shutdown.js";
@@ -88,7 +87,6 @@ export async function createServer(
   const hitlGate = config.security?.hitl
     ? new HitlGate(config.stateDir, config.security.hitl, { workspace: config.agy.workspace })
     : undefined;
-  const previewStore = new ImagePreviewStore();
   const snapshotStore = new SnapshotStore(config.stateDir);
   const checkpointStore = new CheckpointStore(config.stateDir, snapshotStore);
   const bridge = options.bridge ?? new AgyBridge(config.agy, config.logging, {
@@ -96,7 +94,6 @@ export async function createServer(
     diagnostics: config.diagnostics,
     workspaces: config.workspaces,
     hitl: hitlGate,
-    previewStore,
     snapshotStore,
     checkpointStore,
   });
@@ -140,7 +137,6 @@ export async function createServer(
       ownerToken: config.oauth.ownerToken,
       activity: activityStore,
       hitl: hitlGate,
-      previewStore,
       snapshotStore,
       checkpointStore,
       workspace: config.agy.workspace,
@@ -191,15 +187,6 @@ export async function createServer(
       }
 
       const incomingSessionId = req.header("mcp-session-id")?.trim() || undefined;
-      const incomingWorkspace = req.header("x-devspace-workspace")?.trim() || undefined;
-      if (incomingSessionId && incomingWorkspace) {
-        try {
-          bridge.setSessionWorkspace(incomingSessionId, incomingWorkspace);
-        } catch (wsErr) {
-          sendJsonRpcError(res, 400, -32602, wsErr instanceof Error ? wsErr.message : String(wsErr));
-          return;
-        }
-      }
 
       if (req.method === "DELETE") {
         bridge.dropMcpSession(incomingSessionId);

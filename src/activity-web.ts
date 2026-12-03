@@ -1,11 +1,9 @@
-import { readFileSync } from "node:fs";
 import { randomBytes, timingSafeEqual } from "node:crypto";
 import express, { type Request, type Response, type Router } from "express";
 import type { ActivityStore, BottleneckStats } from "./activity-store.js";
 import type { RunningTaskSnapshot } from "./agy-bridge.js";
 import type { HitlApprovalRecord, HitlGate } from "./hitl-gate.js";
-import { ALLOWED_PREVIEW_MIMES, type ImagePreviewStore } from "./multimodal.js";
-import { redactSecrets, resolveSafePath, type PathGuardPolicy } from "./security.js";
+import { redactSecrets, type PathGuardPolicy } from "./security.js";
 import type { CheckpointMeta, CheckpointStore } from "./checkpoint-store.js";
 import type { FileSnapshotMeta, SnapshotStore } from "./snapshot-store.js";
 
@@ -22,7 +20,6 @@ export interface ActivityWebOptions {
   ownerToken: string;
   activity: ActivityStore;
   hitl?: HitlGate;
-  previewStore?: ImagePreviewStore;
   snapshotStore?: SnapshotStore;
   checkpointStore?: CheckpointStore;
   workspace?: string;
@@ -42,7 +39,6 @@ export function createActivityWebRouter(options: ActivityWebOptions): ActivityWe
     ownerToken,
     activity,
     hitl,
-    previewStore,
     snapshotStore,
     checkpointStore,
     workspace,
@@ -506,30 +502,6 @@ export function createActivityWebRouter(options: ActivityWebOptions): ActivityWe
 
   router.post("/api/approvals/:id/approve", handleApprovalDecision("approved"));
   router.post("/api/approvals/:id/deny", handleApprovalDecision("denied"));
-
-  router.get("/preview/:token", (req, res) => {
-    if (!isAuthenticated(req)) {
-      res.status(401).json({ error: "Unauthorized" });
-      return;
-    }
-    const token = String(req.params.token ?? "").trim();
-    const entry = previewStore?.resolve(token);
-    if (!entry || !ALLOWED_PREVIEW_MIMES.has(entry.mimeType)) {
-      res.status(404).json({ error: "Preview not found or expired" });
-      return;
-    }
-    try {
-      const safePath = pathGuardPolicy
-        ? resolveSafePath(entry.path, pathGuardPolicy)
-        : entry.path;
-      const bytes = readFileSync(safePath);
-      res.setHeader("X-Content-Type-Options", "nosniff");
-      res.setHeader("Cache-Control", "no-store");
-      res.type(entry.mimeType).send(bytes);
-    } catch {
-      res.status(404).json({ error: "Preview file unavailable" });
-    }
-  });
 
   router.get(["/", ""], (req, res) => {
     if (!isAuthenticated(req)) {

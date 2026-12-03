@@ -3,7 +3,6 @@ import { AgyBridge } from "./agy-bridge.js";
 import { CheckpointStore } from "./checkpoint-store.js";
 import { CodeModeManager } from "./code-mode.js";
 import { loadConfig } from "./config.js";
-import { ImagePreviewStore } from "./multimodal.js";
 import { SnapshotStore } from "./snapshot-store.js";
 import { createStdioMcpServer } from "./stdio-server.js";
 
@@ -44,7 +43,6 @@ async function main(): Promise<void> {
       }
     : undefined;
 
-  const previewStore = new ImagePreviewStore();
   const snapshotStore = new SnapshotStore(config.stateDir);
   const checkpointStore = new CheckpointStore(config.stateDir, snapshotStore);
 
@@ -52,7 +50,6 @@ async function main(): Promise<void> {
     security,
     diagnostics: config.diagnostics,
     workspaces: config.workspaces,
-    previewStore,
     snapshotStore,
     checkpointStore,
   });

@@ -28,7 +28,6 @@ import {
 import type { AgyBridgeConfig, DiagnosticsConfig, SecurityConfig, ShellSandboxConfig, WorkspaceProfileConfig } from "./config.js";
 import type { HitlGate } from "./hitl-gate.js";
 import { commandPreview, logEvent, type LoggingConfig } from "./logger.js";
-import type { ImagePreviewStore } from "./multimodal.js";
 import { describeActiveShell } from "./pty-provider.js";
 import { cleanGeminiToolSchema } from "./schema-clean.js";
 import { normalizeLockKey, redactSecrets, resolveSafePath, type PathGuardPolicy } from "./security.js";
@@ -161,7 +160,6 @@ export class AgyBridge {
   private readonly shellSandbox: ShellSandboxConfig | undefined;
   private readonly diagnosticsConfig: DiagnosticsConfig | undefined;
   private readonly hitl: HitlGate | undefined;
-  private readonly previewStore: ImagePreviewStore | undefined;
   private readonly snapshotStore: SnapshotStore | undefined;
   private readonly checkpointStore: CheckpointStore | undefined;
   private gcTimer: NodeJS.Timeout | undefined;
@@ -175,7 +173,6 @@ export class AgyBridge {
       diagnostics?: DiagnosticsConfig;
       workspaces?: Record<string, WorkspaceProfileConfig>;
       hitl?: HitlGate;
-      previewStore?: ImagePreviewStore;
       snapshotStore?: SnapshotStore;
       checkpointStore?: CheckpointStore;
     },
@@ -193,7 +190,6 @@ export class AgyBridge {
     }
     this.diagnosticsConfig = options?.diagnostics;
     this.hitl = options?.hitl;
-    this.previewStore = options?.previewStore;
     this.snapshotStore = options?.snapshotStore;
     this.checkpointStore = options?.checkpointStore;
   }
@@ -420,7 +416,6 @@ export class AgyBridge {
             policy: callPolicy,
             multimodalMode: this.config.multimodalMode ?? "raw",
             multimodal: this.config.multimodal,
-            previewStore: this.previewStore,
           });
           outText = res.text;
           images = res.images;
