@@ -6,7 +6,7 @@ import { test } from "node:test";
 import { computeContentHash, executeMultiEditFile } from "./agy-file-tools.js";
 import { validateAgyToolArgs } from "./agy-tool-schemas.js";
 
-test("P1 multi_edit applies non-overlapping edits atomically, preserves CRLF, and chains ContentHash", () => {
+test("P1 multi_edit applies non-overlapping edits atomically, preserves CRLF, and chains ContentHash", async () => {
   const dir = mkdtempSync(join(tmpdir(), "p3-multiedit-"));
   const file = join(dir, "sample.ts");
   try {
@@ -15,7 +15,7 @@ test("P1 multi_edit applies non-overlapping edits atomically, preserves CRLF, an
     const hash1 = computeContentHash(readFileSync(file));
 
     let beforeWriteCalls = 0;
-    const res1 = executeMultiEditFile(
+    const res1 = await executeMultiEditFile(
       {
         Path: file,
         ExpectedHash: hash1,
@@ -38,7 +38,7 @@ test("P1 multi_edit applies non-overlapping edits atomically, preserves CRLF, an
     assert.ok(m, `Expected ContentHash in output: ${res1.text}`);
 
     // Chain second edit using returned ContentHash
-    executeMultiEditFile(
+    await executeMultiEditFile(
       {
         Path: file,
         ExpectedHash: m[1],
@@ -52,7 +52,7 @@ test("P1 multi_edit applies non-overlapping edits atomically, preserves CRLF, an
   }
 });
 
-test("P1 multi_edit aborts atomically on overlap, missing target, ambiguity, or hash conflict", () => {
+test("P1 multi_edit aborts atomically on overlap, missing target, ambiguity, or hash conflict", async () => {
   const dir = mkdtempSync(join(tmpdir(), "p3-multiedit-fail-"));
   const file = join(dir, "sample.txt");
   try {
@@ -67,9 +67,9 @@ test("P1 multi_edit aborts atomically on overlap, missing target, ambiguity, or 
     };
 
     // 1. Overlap
-    assert.throws(
-      () =>
-        executeMultiEditFile(
+    await assert.rejects(
+      async () =>
+        await executeMultiEditFile(
           {
             Path: file,
             Edits: [
@@ -83,9 +83,9 @@ test("P1 multi_edit aborts atomically on overlap, missing target, ambiguity, or 
     );
 
     // 2. Missing second target
-    assert.throws(
-      () =>
-        executeMultiEditFile(
+    await assert.rejects(
+      async () =>
+        await executeMultiEditFile(
           {
             Path: file,
             Edits: [
@@ -99,9 +99,9 @@ test("P1 multi_edit aborts atomically on overlap, missing target, ambiguity, or 
     );
 
     // 3. Ambiguous match without AllowMultiple
-    assert.throws(
-      () =>
-        executeMultiEditFile(
+    await assert.rejects(
+      async () =>
+        await executeMultiEditFile(
           {
             Path: file,
             Edits: [{ Target: "alpha", Replacement: "ALPHA" }],
@@ -112,9 +112,9 @@ test("P1 multi_edit aborts atomically on overlap, missing target, ambiguity, or 
     );
 
     // 4. ExpectedHash mismatch
-    assert.throws(
-      () =>
-        executeMultiEditFile(
+    await assert.rejects(
+      async () =>
+        await executeMultiEditFile(
           {
             Path: file,
             ExpectedHash: "000000000000",
@@ -126,7 +126,7 @@ test("P1 multi_edit aborts atomically on overlap, missing target, ambiguity, or 
     );
 
     // 5. DryRun does not modify disk or trigger snapshot
-    const dryRes = executeMultiEditFile(
+    const dryRes = await executeMultiEditFile(
       {
         Path: file,
         DryRun: true,

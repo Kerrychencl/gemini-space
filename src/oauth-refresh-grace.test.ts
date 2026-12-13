@@ -143,7 +143,8 @@ async function testGraceExpiryAndOriginalTtl(root: string): Promise<void> {
     setNowSeconds(baseSeconds + 9);
     const secondRotation = await provider.exchangeRefreshToken(client, tokens.refresh_token);
     assert.equal(readRefreshExpiry(stateDir, tokens.refresh_token), baseSeconds + 15);
-    assert.equal(readRefreshExpiry(stateDir, secondRotation.refresh_token!), baseSeconds + 9 + 30);
+    assert.equal(secondRotation.refresh_token, firstRotation.refresh_token);
+    assert.equal(readRefreshExpiry(stateDir, secondRotation.refresh_token!), baseSeconds + 5 + 30);
 
     setNowSeconds(baseSeconds + 15);
     const atBoundary = await provider.exchangeRefreshToken(client, tokens.refresh_token);

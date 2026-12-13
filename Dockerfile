@@ -8,6 +8,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     curl \
     ca-certificates \
     procps \
+    ripgrep \
     poppler-utils \
     tini \
   && rm -rf /var/lib/apt/lists/*
@@ -87,6 +88,10 @@ ENV DEVSPACE_SHELL_UID=1001 \
 EXPOSE 7676
 
 WORKDIR /workspace
+
+ENV PLAYWRIGHT_BROWSERS_PATH=/ms-playwright
+RUN npx -y playwright install --with-deps chromium \
+    && chmod -R a+rX /ms-playwright
 
 ENTRYPOINT ["/usr/bin/tini", "-s", "--", "/app/docker-entrypoint.sh"]
 CMD ["serve"]

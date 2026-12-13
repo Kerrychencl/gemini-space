@@ -6,7 +6,7 @@ import { openDatabase, type DatabaseHandle } from "./db/client.js";
 import { expandHomePath } from "./path-utils.js";
 import { isPathInsideRoot, redactSecrets, resolveCanonicalPath } from "./security.js";
 
-export type HitlToolName = "write_file" | "edit_file" | "run_command";
+export type HitlToolName = "write_file" | "edit_file" | "run_command" | (string & {});
 export type HitlApprovalStatus = "pending" | "approved" | "denied" | "expired";
 
 export interface HitlApprovalRecord {
@@ -28,6 +28,8 @@ export interface HitlCheckRequest {
   contentForFingerprint: string;
   summary: string;
   holdMs: number;
+  forceApproval?: boolean;
+  forceReason?: string;
 }
 
 interface ApprovalRow {
@@ -44,6 +46,207 @@ interface ApprovalRow {
 
 const MAX_HITL_HOLD_MS = 40_000;
 const APPROVED_PASS_TTL_MS = 5 * 60_000;
+
+const HIGH_RISK_DISK_EXECUTABLES = new Set(["mkfs", "dd", "format", "diskpart"]);
+const ENV_ASSIGNMENT_RE = /^[A-Za-z_][A-Za-z0-9_]*=/;
+const SUDO_ARG_FLAGS = new Set(["-u", "-g", "-p", "-C", "-h", "-r", "-t", "-U", "-T"]);
+const ENV_ARG_FLAGS = new Set(["-u", "-C", "-S"]);
+
+/**
+ * Splits a shell command line into executable segments on shell control
+ * operators (&&, ||, ;, |, newlines, subshell/command-substitution boundaries)
+ * while respecting single/double quotes and backslash escapes.
+ * For each segment, skips leading env assignments and wrapper commands
+ * (sudo, env, command, nohup) and returns the normalized basename of the
+ * primary executable (lowercased, trailing `.exe` stripped).
+ */
+export function extractCommandExecutables(command: string): string[] {
+  const segments: string[][] = [];
+  let currentTokens: string[] = [];
+  let currentToken = "";
+  let hasToken = false;
+  let quote: "'" | '"' | null = null;
+
+  const flushToken = () => {
+    if (hasToken) {
+      currentTokens.push(currentToken);
+      currentToken = "";
+      hasToken = false;
+    }
+  };
+
+  const flushSegment = () => {
+    flushToken();
+    if (currentTokens.length > 0) {
+      segments.push(currentTokens);
+      currentTokens = [];
+    }
+  };
+
+  for (let i = 0; i < command.length; i += 1) {
+    const ch = command[i]!;
+    const next = i + 1 < command.length ? command[i + 1] : "";
+
+    if (quote === "'") {
+      if (ch === "'") {
+        quote = null;
+      } else {
+        currentToken += ch;
+        hasToken = true;
+      }
+      continue;
+    }
+
+    if (quote === '"') {
+      if (ch === "\\" && next) {
+        currentToken += next;
+        hasToken = true;
+        i += 1;
+        continue;
+      }
+      if (ch === '"') {
+        quote = null;
+        continue;
+      }
+      if (ch === "$" && next === "(") {
+        flushSegment();
+        i += 1;
+        continue;
+      }
+      if (ch === "`") {
+        flushSegment();
+        continue;
+      }
+      currentToken += ch;
+      hasToken = true;
+      continue;
+    }
+
+    // Outside quotes
+    if (ch === "\\" && next) {
+      currentToken += next;
+      hasToken = true;
+      i += 1;
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      quote = ch;
+      hasToken = true;
+      continue;
+    }
+    if ((ch === "&" && next === "&") || (ch === "|" && next === "|")) {
+      flushSegment();
+      i += 1;
+      continue;
+    }
+    if (ch === "$" && next === "(") {
+      flushSegment();
+      i += 1;
+      continue;
+    }
+    if (ch === ";" || ch === "|" || ch === "&" || ch === "\n" || ch === "\r" || ch === "(" || ch === ")" || ch === "`") {
+      flushSegment();
+      continue;
+    }
+    if (/\s/.test(ch)) {
+      flushToken();
+      continue;
+    }
+    currentToken += ch;
+    hasToken = true;
+  }
+  flushSegment();
+
+  const executables: string[] = [];
+  for (const tokens of segments) {
+    const exe = extractPrimaryExecutable(tokens);
+    if (exe) executables.push(exe);
+  }
+  return executables;
+}
+
+function normalizeExecutableName(raw: string): string {
+  const base = raw.split(/[\\/]/).pop() ?? raw;
+  return base.toLowerCase().replace(/\.exe$/i, "");
+}
+
+function extractPrimaryExecutable(tokens: readonly string[]): string | null {
+  let idx = 0;
+  while (idx < tokens.length) {
+    const tok = tokens[idx]!;
+    if (ENV_ASSIGNMENT_RE.test(tok)) {
+      idx += 1;
+      continue;
+    }
+    const norm = normalizeExecutableName(tok);
+    if (norm === "sudo") {
+      idx += 1;
+      while (idx < tokens.length) {
+        const arg = tokens[idx]!;
+        if (arg === "--") {
+          idx += 1;
+          break;
+        }
+        if (ENV_ASSIGNMENT_RE.test(arg)) {
+          idx += 1;
+          continue;
+        }
+        if (arg.startsWith("-")) {
+          idx += SUDO_ARG_FLAGS.has(arg) ? 2 : 1;
+          continue;
+        }
+        break;
+      }
+      continue;
+    }
+    if (norm === "env") {
+      idx += 1;
+      while (idx < tokens.length) {
+        const arg = tokens[idx]!;
+        if (arg === "--") {
+          idx += 1;
+          break;
+        }
+        if (ENV_ASSIGNMENT_RE.test(arg)) {
+          idx += 1;
+          continue;
+        }
+        if (arg.startsWith("-")) {
+          idx += ENV_ARG_FLAGS.has(arg) ? 2 : 1;
+          continue;
+        }
+        break;
+      }
+      continue;
+    }
+    if (norm === "command") {
+      idx += 1;
+      while (idx < tokens.length) {
+        const arg = tokens[idx]!;
+        if (arg === "--") {
+          idx += 1;
+          break;
+        }
+        if (arg.startsWith("-")) {
+          idx += 1;
+          continue;
+        }
+        break;
+      }
+      continue;
+    }
+    if (norm === "nohup") {
+      idx += 1;
+      continue;
+    }
+    return norm || null;
+  }
+  return null;
+}
+
+function isHighRiskDiskExecutable(exe: string): boolean {
+  return HIGH_RISK_DISK_EXECUTABLES.has(exe) || exe.startsWith("mkfs.");
+}
 
 export class HitlGate {
   private readonly database: DatabaseHandle;
@@ -87,6 +290,11 @@ export class HitlGate {
 
     if (req.tool === "run_command") {
       const cmd = req.targetOrCommand;
+      for (const exe of extractCommandExecutables(cmd)) {
+        if (isHighRiskDiskExecutable(exe)) {
+          return `matched high-risk executable "${exe}"`;
+        }
+      }
       for (const re of this.compiledCommandPatterns) {
         if (re.test(cmd)) {
           return `matched dangerous command pattern ${re.source}`;
@@ -106,7 +314,13 @@ export class HitlGate {
       const rule = rawRule.trim();
       if (!rule) continue;
       const isPathRule =
-        rule.includes("/") || rule.includes("\\") || rule.startsWith("~") || rule.startsWith(".");
+        rule.includes("/")
+        || rule.includes("\\")
+        || rule.startsWith("~")
+        || rule === "."
+        || rule === ".."
+        || rule.startsWith("./")
+        || rule.startsWith(".\\");
       if (!isPathRule) {
         if (rule.toLowerCase() === targetBase) {
           return `matched protected write path "${rawRule}"`;
@@ -198,7 +412,8 @@ export class HitlGate {
   }
 
   async checkOrAwaitApproval(req: HitlCheckRequest): Promise<void> {
-    const riskReason = this.isHighRisk(req);
+    const riskReason = this.isHighRisk(req)
+      ?? (req.forceApproval ? (req.forceReason ?? `tool policy "${req.tool}" requires approval (ask)`) : null);
     if (!riskReason) return;
 
     const fingerprint = this.computeFingerprint(req);

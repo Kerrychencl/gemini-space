@@ -10,13 +10,21 @@ import type {
   OAuthTokens,
 } from "@modelcontextprotocol/sdk/shared/auth.js";
 import { checkResourceAllowed, resourceUrlFromServerUrl } from "@modelcontextprotocol/sdk/shared/auth-utils.js";
-import { SqliteOAuthClientsStore, SqliteOAuthStore } from "./oauth-store.js";
+import {
+  generateTokenFamilyId,
+  SqliteOAuthClientsStore,
+  SqliteOAuthStore,
+  type OAuthStoreOptions,
+  type PairingCodeResult,
+  type PersistedAccessTokenRecord,
+} from "./oauth-store.js";
 
 export interface OAuthConfig {
   ownerToken: string;
   accessTokenTtlSeconds: number;
   refreshTokenTtlSeconds: number;
   refreshTokenGraceSeconds?: number;
+  refreshTokenGraceMs?: number;
   scopes: string[];
   allowedResourceUrls: string[];
   allowedRedirectHosts: string[];
@@ -104,8 +112,8 @@ function formHtml(params: {
       </dl>
       <form method="post">
 ${hiddenFields}
-        <label for="owner_token">Owner password</label>
-        <input id="owner_token" name="owner_token" type="password" autocomplete="current-password" autofocus required />
+        <label for="owner_token">8 位一次性配對碼（XXXX-XXXX）或主密碼 / Pairing code or Owner password</label>
+        <input id="owner_token" name="owner_token" type="password" placeholder="XXXX-XXXX 或主密碼" autocomplete="current-password" autofocus required />
         <button type="submit">Authorize DevSpace</button>
       </form>
     </main>
@@ -128,9 +136,13 @@ function requestedScopesAllowed(requested: string[], supported: string[]): boole
   return canonicalizeScopes(requested).every((scope) => canonicalSupported.includes(scope));
 }
 
+const TOKEN_CACHE_TTL_MS = 30_000;
+const TOKEN_CACHE_MAX_ENTRIES = 256;
+
 export class SingleUserOAuthProvider implements OAuthServerProvider {
   readonly clientsStore: OAuthRegisteredClientsStore;
   private readonly codes = new Map<string, AuthorizationCodeRecord>();
+  private readonly tokenCache = new Map<string, { record: PersistedAccessTokenRecord; cachedAtMs: number }>();
   private readonly oauthStore: SqliteOAuthStore;
   private readonly resourceServerUrl: URL;
   private readonly allowedResourceUrls: Set<string>;
@@ -139,12 +151,25 @@ export class SingleUserOAuthProvider implements OAuthServerProvider {
     private readonly config: OAuthConfig,
     resourceServerUrl: URL,
     stateDir: string,
+    storeCallbacks?: Pick<OAuthStoreOptions, "onFamilyRevoked" | "onRevokeAll">,
   ) {
     this.resourceServerUrl = resourceUrlFromServerUrl(resourceServerUrl);
     this.allowedResourceUrls = new Set(
       config.allowedResourceUrls.map((url) => resourceUrlFromServerUrl(url).href),
     );
-    this.oauthStore = new SqliteOAuthStore(stateDir, config.refreshTokenGraceSeconds ?? 0);
+    const graceMs = config.refreshTokenGraceMs
+      ?? (config.refreshTokenGraceSeconds !== undefined ? config.refreshTokenGraceSeconds * 1000 : 0);
+    this.oauthStore = new SqliteOAuthStore(stateDir, {
+      refreshTokenGraceMs: graceMs,
+      onFamilyRevoked: (familyId) => {
+        this.tokenCache.clear();
+        storeCallbacks?.onFamilyRevoked?.(familyId);
+      },
+      onRevokeAll: (revokedCount) => {
+        this.tokenCache.clear();
+        storeCallbacks?.onRevokeAll?.(revokedCount);
+      },
+    });
     this.clientsStore = new SqliteOAuthClientsStore(this.oauthStore, config.allowedRedirectHosts);
   }
 
@@ -177,11 +202,15 @@ export class SingleUserOAuthProvider implements OAuthServerProvider {
 
     const providedToken = String(res.req.body?.owner_token ?? "");
 
-    if (!safeEquals(providedToken, this.config.ownerToken)) {
+    const accepted =
+      this.oauthStore.consumePairingCode(providedToken)
+      || safeEquals(providedToken, this.config.ownerToken);
+
+    if (!accepted) {
       res.status(401).setHeader("Content-Type", "text/html; charset=utf-8");
       res.send(
         formHtml({
-          error: "The Owner password was not accepted.",
+          error: "The pairing code or Owner password was not accepted.",
           clientName: client.client_name ?? client.client_id,
           scopes: params.scopes ?? this.config.scopes,
           resource: params.resource,
@@ -234,7 +263,12 @@ export class SingleUserOAuthProvider implements OAuthServerProvider {
 
     this.codes.delete(authorizationCode);
 
-    return this.issueTokens(client.client_id, record.params.scopes ?? this.config.scopes, record.params.resource);
+    return this.issueTokens(
+      client.client_id,
+      record.params.scopes ?? this.config.scopes,
+      record.params.resource,
+      generateTokenFamilyId(),
+    );
   }
 
   async exchangeRefreshToken(
@@ -246,7 +280,7 @@ export class SingleUserOAuthProvider implements OAuthServerProvider {
     const refreshTokenHash = hashToken(refreshToken);
     const record = this.oauthStore.getRefreshToken(refreshTokenHash);
 
-    if (!record || record.clientId !== client.client_id || record.expiresAt < Math.floor(Date.now() / 1000)) {
+    if (!record || record.clientId !== client.client_id) {
       throw new InvalidGrantError("Invalid refresh token");
     }
 
@@ -267,18 +301,43 @@ export class SingleUserOAuthProvider implements OAuthServerProvider {
       throw new AccessDeniedError("Refresh token cannot grant requested scopes");
     }
 
-    return this.issueTokens(
-      client.client_id,
-      requestedScopes,
-      resource ?? recordedResource,
-      refreshTokenHash,
+    const targetResource = resource ?? recordedResource;
+    const rotated = this.oauthStore.rotateTokenPair(refreshTokenHash, (familyId) =>
+      this.buildTokenPair(client.client_id, requestedScopes, targetResource, familyId),
     );
+
+    if (!rotated.ok || !rotated.tokens) {
+      throw new InvalidGrantError(
+        rotated.familyRevoked
+          ? "Refresh token replay detected; session family revoked"
+          : "Invalid refresh token",
+      );
+    }
+
+    return rotated.tokens;
   }
 
   async verifyAccessToken(token: string): Promise<AuthInfo> {
-    const record = this.oauthStore.getAccessToken(hashToken(token));
+    const tokenHash = hashToken(token);
+    const nowMs = Date.now();
+    const nowSec = Math.floor(nowMs / 1000);
+    const cached = this.tokenCache.get(tokenHash);
+    let record: PersistedAccessTokenRecord | undefined;
+    if (cached && nowMs - cached.cachedAtMs < TOKEN_CACHE_TTL_MS && cached.record.expiresAt >= nowSec) {
+      record = cached.record;
+    } else {
+      record = this.oauthStore.getAccessToken(tokenHash);
+      if (record && record.expiresAt >= nowSec) {
+        if (this.tokenCache.size >= TOKEN_CACHE_MAX_ENTRIES) {
+          this.tokenCache.clear();
+        }
+        this.tokenCache.set(tokenHash, { record, cachedAtMs: nowMs });
+      } else {
+        this.tokenCache.delete(tokenHash);
+      }
+    }
 
-    if (!record || record.expiresAt < Math.floor(Date.now() / 1000)) {
+    if (!record || record.expiresAt < nowSec) {
       throw new InvalidTokenError("Invalid or expired access token");
     }
 
@@ -288,13 +347,24 @@ export class SingleUserOAuthProvider implements OAuthServerProvider {
       scopes: canonicalizeScopes(record.scopes),
       expiresAt: record.expiresAt,
       resource: record.resource ? new URL(record.resource) : undefined,
+      ...(record.familyId ? { extra: { familyId: record.familyId } } : {}),
     };
   }
 
   async revokeToken(_client: OAuthClientInformationFull, request: OAuthTokenRevocationRequest): Promise<void> {
     const hashed = hashToken(request.token);
+    this.tokenCache.delete(hashed);
     this.oauthStore.deleteAccessToken(hashed);
     this.oauthStore.deleteRefreshToken(hashed);
+  }
+
+  createPairingCode(ttlSec = 120): PairingCodeResult {
+    return this.oauthStore.createPairingCode(ttlSec);
+  }
+
+  revokeAllSessions(): number {
+    this.tokenCache.clear();
+    return this.oauthStore.revokeAllSessions();
   }
 
   close(): void {
@@ -321,26 +391,36 @@ export class SingleUserOAuthProvider implements OAuthServerProvider {
     return record;
   }
 
-  private issueTokens(
+  private buildTokenPair(
     clientId: string,
     scopes: string[],
     resource?: URL,
-    consumedRefreshTokenHash?: string,
-  ): OAuthTokens {
+    familyId?: string,
+  ): {
+    pair: {
+      accessTokenHash: string;
+      accessToken: { clientId: string; scopes: string[]; expiresAt: number; resource?: string; familyId?: string };
+      refreshTokenHash: string;
+      refreshToken: { clientId: string; scopes: string[]; expiresAt: number; resource?: string; familyId?: string; rotatedAt: number };
+    };
+    tokenResponse: OAuthTokens;
+  } {
     const now = Math.floor(Date.now() / 1000);
     const accessToken = randomToken();
     const refreshToken = randomToken();
     const accessExpiresAt = now + this.config.accessTokenTtlSeconds;
     const refreshExpiresAt = now + this.config.refreshTokenTtlSeconds;
+    const effectiveFamilyId = familyId ?? generateTokenFamilyId();
 
-    const saved = this.oauthStore.saveTokenPair(
-      {
+    return {
+      pair: {
         accessTokenHash: hashToken(accessToken),
         accessToken: {
           clientId,
           scopes,
           expiresAt: accessExpiresAt,
           resource: resource?.href,
+          familyId: effectiveFamilyId,
         },
         refreshTokenHash: hashToken(refreshToken),
         refreshToken: {
@@ -348,22 +428,32 @@ export class SingleUserOAuthProvider implements OAuthServerProvider {
           scopes,
           expiresAt: refreshExpiresAt,
           resource: resource?.href,
+          familyId: effectiveFamilyId,
+          rotatedAt: 0,
         },
       },
-      consumedRefreshTokenHash,
-    );
-
-    if (!saved) {
-      throw new InvalidGrantError("Invalid refresh token");
-    }
-
-    return {
-      access_token: accessToken,
-      token_type: "bearer",
-      expires_in: this.config.accessTokenTtlSeconds,
-      refresh_token: refreshToken,
-      scope: scopes.join(" "),
+      tokenResponse: {
+        access_token: accessToken,
+        token_type: "bearer",
+        expires_in: this.config.accessTokenTtlSeconds,
+        refresh_token: refreshToken,
+        scope: scopes.join(" "),
+      },
     };
+  }
+
+  private issueTokens(
+    clientId: string,
+    scopes: string[],
+    resource?: URL,
+    familyId?: string,
+  ): OAuthTokens {
+    const { pair, tokenResponse } = this.buildTokenPair(clientId, scopes, resource, familyId);
+    const saved = this.oauthStore.saveTokenPair(pair);
+    if (!saved) {
+      throw new InvalidGrantError("Failed to persist OAuth token pair");
+    }
+    return tokenResponse;
   }
 }
 

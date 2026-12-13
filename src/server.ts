@@ -16,6 +16,7 @@ import { CodeModeManager, codeModeToolDefinitions } from "./code-mode.js";
 import { loadConfig, type ServerConfig } from "./config.js";
 import { HitlGate } from "./hitl-gate.js";
 import { logEvent, requestIp, requestPath } from "./logger.js";
+import { McpHubManager } from "./mcp-hub.js";
 import { SingleUserOAuthProvider } from "./oauth-provider.js";
 import { redactSecrets } from "./security.js";
 import { shutdownHttpServer } from "./server-shutdown.js";
@@ -75,7 +76,67 @@ export async function createServer(
 
   const mcpUrl = new URL("/mcp", config.publicBaseUrl);
   const resourceServerUrl = resourceUrlFromServerUrl(mcpUrl);
-  const oauthProvider = new SingleUserOAuthProvider(config.oauth, mcpUrl, config.stateDir);
+
+  interface ActiveMcpConnection {
+    familyId?: string;
+    mcpServer: Server;
+    transport: StreamableHTTPServerTransport;
+    res: Response;
+  }
+  const activeMcpConnections = new Set<ActiveMcpConnection>();
+  const closeActiveMcpConnections = (familyId?: string) => {
+    for (const conn of [...activeMcpConnections]) {
+      if (familyId && conn.familyId !== familyId) continue;
+      activeMcpConnections.delete(conn);
+      void conn.transport.close().catch(() => {});
+      void conn.mcpServer.close().catch(() => {});
+      if (!conn.res.writableEnded && !conn.res.destroyed) {
+        conn.res.destroy();
+      }
+    }
+  };
+  const notifyToolListChanged = () => {
+    for (const conn of [...activeMcpConnections]) {
+      void conn.mcpServer.sendToolListChanged().catch(() => {});
+    }
+  };
+
+  let activityStore: ActivityStore | undefined;
+
+  const oauthProvider = new SingleUserOAuthProvider(config.oauth, mcpUrl, config.stateDir, {
+    onFamilyRevoked: (familyId) => {
+      closeActiveMcpConnections(familyId);
+      logEvent(config.logging, "warn", "oauth_family_revoked", { familyId });
+      try {
+        activityStore?.recordCall({
+          mcpSessionId: "oauth-security",
+          tool: "oauth_family_revoked",
+          args: { familyId },
+          outputText: `OAuth refresh token replay detected; revoked token family ${familyId} and closed active MCP connections.`,
+          durationMs: 0,
+          isError: true,
+        });
+      } catch {
+        // Audit journaling must never fail revocation handling.
+      }
+    },
+    onRevokeAll: (revokedCount) => {
+      closeActiveMcpConnections();
+      logEvent(config.logging, "warn", "oauth_revoke_all", { revokedCount });
+      try {
+        activityStore?.recordCall({
+          mcpSessionId: "web-control-plane",
+          tool: "oauth_revoke_all",
+          args: { revokedCount },
+          outputText: `Revoked all ${revokedCount} OAuth tokens and closed active MCP connections.`,
+          durationMs: 0,
+          isError: false,
+        });
+      } catch {
+        // Audit journaling must never fail revocation handling.
+      }
+    },
+  });
 
   const bearerAuth = requireBearerAuth({
     verifier: oauthProvider,
@@ -96,20 +157,30 @@ export async function createServer(
     hitl: hitlGate,
     snapshotStore,
     checkpointStore,
+    browser: config.browser,
+    selfServerPort: config.listenPort,
   });
   if (ownsBridge) {
     await bridge.start();
   }
+
+  const mcpHub = new McpHubManager(config.mcpHub, {
+    isWritesPaused: () => bridge.isWritesPaused(),
+    getSecurityProfile: () => bridge.getSecurityProfile(),
+    pathGuardPolicy: bridge.getPathGuardPolicy(),
+    workspace: config.agy.workspace,
+  });
 
   const codeMode = config.codeMode.enabled
     ? new CodeModeManager(bridge, config.agy.holdMs, {
       allowFetch: config.codeMode.allowFetch,
       memoryLimitMb: config.codeMode.memoryLimitMb,
       timeoutMs: config.codeMode.timeoutMs,
+      mcpHub,
     })
     : undefined;
 
-  const activityStore = config.activity.enabled || config.ui.enabled
+  activityStore = config.activity.enabled || config.ui.enabled
     ? new ActivityStore(config.stateDir, config.activity.maxCalls)
     : undefined;
 
@@ -118,7 +189,11 @@ export async function createServer(
     buildServerInstructions(config.agy.holdMs, {
       skillsSection: skillRegistry.getInstructionsSection(),
       codeModeEnabled: Boolean(codeMode),
+      browserEnabled: bridge.isToolExposed("preview_web"),
     });
+  const cachedCodeModeTools = codeMode
+    ? codeModeToolDefinitions(config.agy.holdMs, { allowFetch: config.codeMode.allowFetch })
+    : [];
 
   app.use(
     mcpAuthRouter({
@@ -139,6 +214,7 @@ export async function createServer(
       hitl: hitlGate,
       snapshotStore,
       checkpointStore,
+      planStore: bridge.getPlanStore(),
       workspace: config.agy.workspace,
       pathGuardPolicy: bridge.getWebPathGuardPolicy(),
       withPathWriteLock: (p, fn) => bridge.withPathWriteLock(p, fn),
@@ -147,6 +223,27 @@ export async function createServer(
       holdMs: config.agy.holdMs,
       publicBaseUrl: config.publicBaseUrl,
       activeMcpSessions: () => bridge.activeSessionCount(),
+      createPairingCode: (ttlSec) => oauthProvider.createPairingCode(ttlSec),
+      isWritesPaused: () => bridge.isWritesPaused(),
+      setWritesPaused: (paused) => bridge.setWritesPaused(paused),
+      getSecurityProfile: () => bridge.getSecurityProfile(),
+      setSecurityProfile: (profile) => {
+        bridge.setSecurityProfile(profile);
+        notifyToolListChanged();
+      },
+      revokeAllSessions: () => oauthProvider.revokeAllSessions(),
+      getMcpHubStatus: () => mcpHub.getStatusSnapshot(),
+      toggleMcpHubServer: async (id, enabled) => {
+        const ok = await mcpHub.setServerEnabled(id, enabled);
+        if (ok) notifyToolListChanged();
+        return ok;
+      },
+      getToolPolicies: () => bridge.getToolPolicies(),
+      setToolPolicy: (tool, policy) => {
+        bridge.setToolPolicy(tool, policy);
+        notifyToolListChanged();
+      },
+      listKnownTools: () => bridge.listConfiguredToolNames(),
     });
     app.use(WORKSPACE_WEB_PATH, webRouter);
   }
@@ -160,6 +257,9 @@ export async function createServer(
       skillsCount: skillRegistry.getSkills().length,
       codeMode: Boolean(codeMode),
       webUi: config.ui.enabled,
+      writesPaused: bridge.isWritesPaused(),
+      securityProfile: bridge.getSecurityProfile(),
+      mcpHub: mcpHub.getHealthSnapshot(),
     });
   });
 
@@ -214,10 +314,8 @@ export async function createServer(
 
       mcpServer.setRequestHandler(ListToolsRequestSchema, async () => {
         const agyTools = await bridge.listTools();
-        const extraTools = codeMode
-          ? codeModeToolDefinitions(config.agy.holdMs, { allowFetch: config.codeMode.allowFetch })
-          : [];
-        return { tools: [...agyTools, ...extraTools] };
+        const hubTools = mcpHub.isEnabled() ? await mcpHub.listExposedTools() : [];
+        return { tools: [...agyTools, ...cachedCodeModeTools, ...hubTools] };
       });
 
       mcpServer.setRequestHandler(CallToolRequestSchema, async (callReq) => {
@@ -228,6 +326,8 @@ export async function createServer(
         try {
           if (codeMode?.isCodeModeTool(name)) {
             result = await codeMode.callTool(incomingSessionId, name, toolArgs);
+          } else if (mcpHub.isHubTool(name)) {
+            result = await mcpHub.callTool(name, toolArgs);
           } else {
             result = await bridge.callTool(incomingSessionId, name, toolArgs);
           }
@@ -264,7 +364,18 @@ export async function createServer(
         return result;
       });
 
+      const authFamilyId =
+        typeof req.auth?.extra?.familyId === "string" ? req.auth.extra.familyId : undefined;
+      const activeConn: ActiveMcpConnection = {
+        familyId: authFamilyId,
+        mcpServer,
+        transport,
+        res,
+      };
+      activeMcpConnections.add(activeConn);
+
       res.on("close", () => {
+        activeMcpConnections.delete(activeConn);
         void transport.close();
         void mcpServer.close();
       });
@@ -302,6 +413,7 @@ export async function createServer(
       closePromise ??= (async () => {
         webRouter?.close();
         await codeMode?.close();
+        await mcpHub.closeAll();
         if (ownsBridge) {
           await bridge.close();
         }
@@ -348,9 +460,12 @@ async function isMainModule(): Promise<boolean> {
 }
 
 if (await isMainModule()) {
-  const { app, config, close } = await createServer();
+  const { app, config, bridge, close } = await createServer();
   const httpServer = app.listen(config.listenPort, config.host, () => {
-    console.log(`devspace agy-bridge listening on http://${config.host}:${config.listenPort}/mcp`);
+    const addr = httpServer.address();
+    const actualPort = typeof addr === "object" && addr ? addr.port : config.listenPort;
+    bridge.setServerPort(actualPort);
+    console.log(`devspace agy-bridge listening on http://${config.host}:${actualPort}/mcp`);
     console.log(`public base url: ${config.publicBaseUrl}`);
     if (config.ui.enabled) {
       console.log(`activity web ui: ${config.publicBaseUrl}${WORKSPACE_WEB_PATH}/`);

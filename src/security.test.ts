@@ -83,7 +83,7 @@ test("resolveSafePath blocks dangling symlinks pointing outside allowedRoots", (
   }
 });
 
-test("redactSecrets masks high-confidence credentials and edit_file blocks [REDACTED:...] Target", () => {
+test("redactSecrets masks high-confidence credentials and edit_file blocks [REDACTED:...] Target", async () => {
   const base = mkdtempSync(join(tmpdir(), "devspace-redact-"));
   try {
     const raw = [
@@ -104,9 +104,9 @@ test("redactSecrets masks high-confidence credentials and edit_file blocks [REDA
 
     const filePath = join(base, "secret.txt");
     writeFileSync(filePath, raw, "utf8");
-    assert.throws(
-      () =>
-        executeEditFile({
+    await assert.rejects(
+      async () =>
+        await executeEditFile({
           Path: filePath,
           Target: "OPENAI_KEY=[REDACTED:API_KEY]",
           Replacement: "OPENAI_KEY=new",

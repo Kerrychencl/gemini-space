@@ -1,5 +1,6 @@
 import { existsSync, readFileSync, readdirSync, statSync } from "node:fs";
 import { join, relative, resolve } from "node:path";
+import { assertSafeRegex, DEFAULT_MAX_REGEX_LENGTH } from "./regex-guard.js";
 import {
   isPathDenied,
   redactSecrets,
@@ -9,7 +10,7 @@ import {
 
 const ALWAYS_PRUNED_DIRS = new Set([".git", "node_modules"]);
 const DEFAULT_TIME_BUDGET_MS = 5_000;
-const MAX_GREP_PATTERN_LEN = 500;
+const MAX_GREP_PATTERN_LEN = DEFAULT_MAX_REGEX_LENGTH;
 const MAX_GREP_FILE_BYTES = 1024 * 1024; // 1 MB
 const MAX_GREP_OUTPUT_BYTES = 48_000;
 
@@ -236,14 +237,15 @@ export interface GrepMatch {
 }
 
 function buildSafeSearchRegex(pattern: string, isRegex: boolean, caseSensitive: boolean): RegExp {
+  const flags = caseSensitive ? "" : "i";
+  if (isRegex) {
+    assertSafeRegex(pattern, { maxLength: MAX_GREP_PATTERN_LEN, flags, context: "grep" });
+    return new RegExp(pattern, flags);
+  }
   if (pattern.length > MAX_GREP_PATTERN_LEN) {
     throw new Error(`grep pattern exceeds max length (${MAX_GREP_PATTERN_LEN})`);
   }
-  if (isRegex && /(\([^)]*[+*][^)]*\)|\[[^\]]*[+*]\])[+*?]|\*{2,}|\+{2,}/.test(pattern)) {
-    throw new Error("grep regex rejected due to potential catastrophic backtracking (ReDoS guard)");
-  }
-  const flags = caseSensitive ? "" : "i";
-  const source = isRegex ? pattern : pattern.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const source = pattern.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
   return new RegExp(source, flags);
 }
 

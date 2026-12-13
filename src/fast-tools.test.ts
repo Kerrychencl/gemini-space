@@ -145,6 +145,7 @@ test("agy-fast: apply_edits integrates with CheckpointStore/SnapshotStore/HitlGa
       stdio: ["ignore", "pipe", "pipe"],
     });
   git(["init"]);
+  git(["config", "core.autocrlf", "false"]);
   git(["config", "user.email", "t@example.com"]);
   git(["config", "user.name", "Tester"]);
 
@@ -294,7 +295,7 @@ test("agy-fast: run_checks strips secret env vars and drops to UID 1001 on Linux
       commands: [
         {
           name: "env-and-id",
-          command: "node -e \"console.log('TOK=' + (process.env.DEVSPACE_OAUTH_OWNER_TOKEN || 'MISSING') + (process.getuid ? ' UID=' + process.getuid() : ''))\"",
+          command: "node -e \"console.log('TOK=' + (process.env.DEVSPACE_OAUTH_OWNER_TOKEN ? process.env.DEVSPACE_OAUTH_OWNER_TOKEN : 'MISSING') + (process.getuid ? ' UID=' + process.getuid() : ''))\"",
         },
       ],
     });

@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { mkdirSync } from "node:fs";
+import { basename, dirname, resolve } from "node:path";
 import {
   executeManageTask,
   executeRunCommand,
@@ -25,13 +26,16 @@ import {
   validateAgyToolArgs,
   type AgyFunctionDeclaration,
 } from "./agy-tool-schemas.js";
-import type { AgyBridgeConfig, DiagnosticsConfig, SecurityConfig, ShellSandboxConfig, WorkspaceProfileConfig } from "./config.js";
+import { DEFAULT_BLOCKED_BROWSER_HOSTS } from "./browser-egress-proxy.js";
+import { BrowserPreviewManager, type PreviewWebArgs } from "./browser-preview.js";
+import { SECURITY_PROFILES, TOOL_POLICIES, type AgyBridgeConfig, type BrowserConfig, type DiagnosticsConfig, type SecurityConfig, type SecurityProfile, type ShellSandboxConfig, type ToolPolicy, type WorkspaceProfileConfig } from "./config.js";
 import type { HitlGate } from "./hitl-gate.js";
 import { commandPreview, logEvent, type LoggingConfig } from "./logger.js";
 import { describeActiveShell } from "./pty-provider.js";
 import { cleanGeminiToolSchema } from "./schema-clean.js";
 import { normalizeLockKey, redactSecrets, resolveSafePath, type PathGuardPolicy } from "./security.js";
 import type { CheckpointStore } from "./checkpoint-store.js";
+import { formatPlanText, PlanStore } from "./plan-store.js";
 import type { SnapshotStore } from "./snapshot-store.js";
 
 export type { AgyFunctionDeclaration };
@@ -124,7 +128,7 @@ class McpSessionEntry implements SessionTaskContext {
 
 export function buildServerInstructions(
   holdMs: number,
-  options: { skillsSection?: string; codeModeEnabled?: boolean } = {},
+  options: { skillsSection?: string; codeModeEnabled?: boolean; browserEnabled?: boolean } = {},
 ): string {
   const holdSeconds = Math.round(holdMs / 1000);
   const { os, shell } = describeActiveShell();
@@ -135,11 +139,18 @@ export function buildServerInstructions(
     `Non-daemon run_command calls automatically wait on the server for up to ${holdSeconds} seconds so most commands finish in one call.`,
     `If run_command exceeds ${holdSeconds} seconds and returns a background task id, call manage_task with Action "status" and that TaskId: the server holds each status check up to ${holdSeconds} seconds until the task finishes. Repeat until completion when your task depends on the output.`,
     "Completion notices for background tasks in your session are also appended to subsequent tool results.",
+    "For multi-step tasks, use manage_plan (Action: 'set' | 'get' | 'clear') to track your goal, step statuses, and key findings in real time on the owner's /web/ dashboard.",
   ];
+
+  if (options.browserEnabled) {
+    parts.push(
+      "Use preview_web to inspect web pages with headless Chromium (console/network errors, DOM text, lightweight interactions, and optional PNG screenshots) routed through a local SSRF-protected egress proxy; call preview_web with Action 'close' when finished to release browser resources.",
+    );
+  }
 
   if (options.codeModeEnabled) {
     parts.push(
-      "When you need to chain or fan out many local file/command operations in a single turn, prefer `execute` (Code Mode) to run an async JS snippet calling `tools.read_file` / `tools.edit_file` / `tools.run_command` and return the aggregated result.",
+      "When you need to chain or fan out many local file/command operations in a single turn, prefer `execute` (Code Mode) to run an async JS snippet calling `tools.read_file` / `tools.edit_file` / `tools.run_command` / `tools.batch_search` / `tools.apply_edits` / `tools.read_slices` / `tools.quick_outline` / `tools.run_checks` and return the aggregated result.",
     );
   }
 
@@ -154,6 +165,7 @@ export class AgyBridge {
   private readonly mcpSessions = new Map<string, McpSessionEntry>();
   private readonly sessionsByUuid = new Map<string, McpSessionEntry>();
   private readonly fileWriteLocks = new Map<string, Promise<void>>();
+  private cachedTools: ExposedMcpTool[] | undefined;
   private readonly pathGuardPolicy: PathGuardPolicy | undefined;
   private readonly securityConfig: SecurityConfig | undefined;
   private readonly workspaces: Record<string, WorkspaceProfileConfig>;
@@ -162,8 +174,14 @@ export class AgyBridge {
   private readonly hitl: HitlGate | undefined;
   private readonly snapshotStore: SnapshotStore | undefined;
   private readonly checkpointStore: CheckpointStore | undefined;
+  private readonly planStore: PlanStore;
+  private readonly browserConfig: BrowserConfig;
+  private readonly browserPreview: BrowserPreviewManager;
   private gcTimer: NodeJS.Timeout | undefined;
   private closing = false;
+  private writesPaused = false;
+  private securityProfile: SecurityProfile = "power";
+  private readonly toolPolicies = new Map<string, ToolPolicy>();
 
   constructor(
     private readonly config: AgyBridgeConfig,
@@ -175,9 +193,22 @@ export class AgyBridge {
       hitl?: HitlGate;
       snapshotStore?: SnapshotStore;
       checkpointStore?: CheckpointStore;
+      planStore?: PlanStore;
+      browser?: BrowserConfig;
+      selfServerPort?: number;
+      browserPreview?: BrowserPreviewManager;
     },
   ) {
     this.securityConfig = options?.security;
+    this.securityProfile = options?.security?.profile ?? "power";
+    if (options?.security?.toolPolicies) {
+      for (const [toolName, policy] of Object.entries(options.security.toolPolicies)) {
+        const trimmed = toolName.trim();
+        if (trimmed && (TOOL_POLICIES as readonly string[]).includes(policy)) {
+          this.toolPolicies.set(trimmed, policy);
+        }
+      }
+    }
     this.workspaces = options?.workspaces ?? {};
     if (options?.security) {
       this.pathGuardPolicy = {
@@ -192,6 +223,31 @@ export class AgyBridge {
     this.hitl = options?.hitl;
     this.snapshotStore = options?.snapshotStore;
     this.checkpointStore = options?.checkpointStore;
+    this.planStore = options?.planStore ?? new PlanStore();
+    this.browserConfig = options?.browser ?? {
+      enabled: true,
+      allowedLoopbackPorts: [],
+      blockedHosts: [...DEFAULT_BLOCKED_BROWSER_HOSTS],
+      timeoutMs: 20_000,
+      idleCloseMs: 120_000,
+      maxTextChars: 4_000,
+      executablePath: null,
+    };
+    this.browserPreview = options?.browserPreview ?? new BrowserPreviewManager(this.browserConfig, {
+      selfServerPort: options?.selfServerPort,
+    });
+  }
+
+  getPlanStore(): PlanStore {
+    return this.planStore;
+  }
+
+  setServerPort(port: number): void {
+    this.browserPreview.setSelfServerPort(port);
+  }
+
+  getBrowserPreviewManager(): BrowserPreviewManager {
+    return this.browserPreview;
   }
 
   getPathGuardPolicy(mcpSessionId?: string): PathGuardPolicy | undefined {
@@ -341,23 +397,79 @@ export class AgyBridge {
     }
     this.mcpSessions.clear();
     this.sessionsByUuid.clear();
+    this.planStore.clearAll();
+    await this.browserPreview.close();
   }
 
   async listTools(): Promise<ExposedMcpTool[]> {
-    const allowed = new Set(this.config.exposedTools);
-    const builtin = AGY_BUILTIN_DECLARATIONS
-      .filter((d) => allowed.has(d.name) && d.name !== "ask_question")
-      .map((d) => ({
-        name: d.name,
-        description: d.description ?? "",
-        inputSchema: cleanGeminiToolSchema(d.parameters ?? d.parametersJsonSchema ?? { type: "object" }),
-      }));
-    const fast = fastToolDefinitions().filter((d) => allowed.has(d.name));
-    return [...builtin, ...fast];
+    if (!this.cachedTools) {
+      const allowed = new Set(this.config.exposedTools);
+      if (!this.browserConfig.enabled) {
+        allowed.delete("preview_web");
+      }
+      for (const [toolName, policy] of this.toolPolicies.entries()) {
+        if (policy === "deny") {
+          allowed.delete(toolName);
+        }
+      }
+      const builtin = AGY_BUILTIN_DECLARATIONS
+        .filter((d) => allowed.has(d.name) && d.name !== "ask_question")
+        .map((d) => ({
+          name: d.name,
+          description: d.description ?? "",
+          inputSchema: cleanGeminiToolSchema(d.parameters ?? d.parametersJsonSchema ?? { type: "object" }),
+        }));
+      const fast = fastToolDefinitions().filter((d) => allowed.has(d.name));
+      this.cachedTools = [...builtin, ...fast];
+    }
+    return this.cachedTools;
   }
 
   isToolExposed(name: string): boolean {
+    if (name === "preview_web" && !this.browserConfig.enabled) {
+      return false;
+    }
+    if (this.toolPolicies.get(name) === "deny") {
+      return false;
+    }
     return name !== "ask_question" && this.config.exposedTools.includes(name);
+  }
+
+  getToolPolicies(): Record<string, ToolPolicy> {
+    return Object.fromEntries(this.toolPolicies.entries());
+  }
+
+  getToolPolicy(name: string): ToolPolicy | undefined {
+    return this.toolPolicies.get(name.trim());
+  }
+
+  setToolPolicy(name: string, policy: ToolPolicy | "default" | null | undefined): void {
+    const trimmed = name.trim();
+    if (!trimmed) {
+      throw new AgyToolExecutionError("Tool name is required");
+    }
+    if (policy === null || policy === undefined || policy === "default") {
+      this.toolPolicies.delete(trimmed);
+      this.cachedTools = undefined;
+      return;
+    }
+    if (!(TOOL_POLICIES as readonly string[]).includes(policy)) {
+      throw new AgyToolExecutionError(
+        `Invalid tool policy "${String(policy)}". Expected one of: ${TOOL_POLICIES.join(", ")}, default`,
+      );
+    }
+    this.toolPolicies.set(trimmed, policy);
+    this.cachedTools = undefined;
+  }
+
+  listConfiguredToolNames(): string[] {
+    const names = new Set<string>();
+    for (const tool of this.config.exposedTools) {
+      if (tool === "ask_question") continue;
+      if (tool === "preview_web" && !this.browserConfig.enabled) continue;
+      names.add(tool);
+    }
+    return [...names];
   }
 
   dropMcpSession(mcpSessionId: string | undefined): void {
@@ -367,10 +479,143 @@ export class AgyBridge {
     if (!entry || entry.hasRunningTasks()) return;
     this.sessionsByUuid.delete(entry.sessionUuid);
     this.mcpSessions.delete(key);
+    this.planStore.clear(key);
   }
 
   activeSessionCount(): number {
     return this.mcpSessions.size;
+  }
+
+  isWritesPaused(): boolean {
+    return this.writesPaused;
+  }
+
+  setWritesPaused(paused: boolean): void {
+    this.writesPaused = Boolean(paused);
+  }
+
+  getSecurityProfile(): SecurityProfile {
+    return this.securityProfile;
+  }
+
+  setSecurityProfile(profile: SecurityProfile): void {
+    if (!(SECURITY_PROFILES as readonly string[]).includes(profile)) {
+      throw new AgyToolExecutionError(
+        `Invalid security profile "${String(profile)}". Expected one of: ${SECURITY_PROFILES.join(", ")}`,
+      );
+    }
+    this.securityProfile = profile;
+    this.cachedTools = undefined;
+  }
+
+  private isAllowedWhileWritesPaused(name: string, args: Record<string, unknown>): boolean {
+    if (
+      name === "read_file"
+      || name === "explore_workspace"
+      || name === "batch_search"
+      || name === "quick_outline"
+      || name === "read_slices"
+      || name === "manage_plan"
+    ) {
+      return true;
+    }
+    if (name === "manage_task") {
+      const action = typeof args.Action === "string" ? args.Action : "";
+      return action === "list" || action === "status" || action === "kill";
+    }
+    if (name === "preview_web") {
+      const hasScreenshot = typeof args.ScreenshotPath === "string" && args.ScreenshotPath.trim().length > 0;
+      return !hasScreenshot;
+    }
+    return false;
+  }
+
+  private isRootGovernanceFile(rawPath: string, workspaceRoot: string): boolean {
+    if (!rawPath || !rawPath.trim()) return false;
+    const resolvedTarget = resolve(workspaceRoot, rawPath);
+    const resolvedRoot = resolve(workspaceRoot);
+    const parent = normalizeLockKey(dirname(resolvedTarget), workspaceRoot);
+    const rootKey = normalizeLockKey(resolvedRoot, workspaceRoot);
+    if (parent !== rootKey) return false;
+    const base = basename(resolvedTarget).toLowerCase();
+    return base === "agents.md" || base === "claude.md";
+  }
+
+  private checkSecurityProfile(
+    name: string,
+    args: Record<string, unknown>,
+    workspaceRoot: string,
+  ): string | null {
+    const profile = this.securityProfile;
+    if (profile === "power") return null;
+
+    if (profile === "readonly") {
+      if (
+        name === "read_file"
+        || name === "explore_workspace"
+        || name === "batch_search"
+        || name === "quick_outline"
+        || name === "read_slices"
+        || name === "manage_plan"
+      ) {
+        return null;
+      }
+      if (name === "manage_task") {
+        const action = typeof args.Action === "string" ? args.Action : "";
+        if (action === "list" || action === "status") {
+          return null;
+        }
+      }
+      if (name === "preview_web") {
+        const hasScreenshot = typeof args.ScreenshotPath === "string" && args.ScreenshotPath.trim().length > 0;
+        if (!hasScreenshot) {
+          return null;
+        }
+        return `[PROFILE_FORBIDDEN] (profile=readonly) preview_web with ScreenshotPath is not allowed in readonly security profile.`;
+      }
+      return `[PROFILE_FORBIDDEN] (profile=readonly) Tool "${name}" is not allowed in readonly security profile.`;
+    }
+
+    // profile === "standard"
+    if (name === "run_command" || name === "run_checks") {
+      return `[PROFILE_FORBIDDEN] (profile=standard) Free shell execution tool "${name}" is disabled in standard security profile. Use run_diagnostics or switch to power profile.`;
+    }
+    if (name === "manage_task") {
+      const action = typeof args.Action === "string" ? args.Action : "";
+      if (action === "send_input") {
+        return `[PROFILE_FORBIDDEN] (profile=standard) manage_task(send_input) is disabled in standard security profile.`;
+      }
+    }
+    if (name === "preview_web") {
+      const screenshotPath = typeof args.ScreenshotPath === "string" ? args.ScreenshotPath.trim() : "";
+      if (screenshotPath && this.isRootGovernanceFile(screenshotPath, workspaceRoot)) {
+        return `[PROFILE_FORBIDDEN] (profile=standard) Modifying root governance file "${basename(screenshotPath)}" is blocked in standard security profile.`;
+      }
+    }
+    if (name === "write_file" || name === "edit_file" || name === "multi_edit") {
+      const targetPath = typeof args.Path === "string" ? args.Path : "";
+      if (this.isRootGovernanceFile(targetPath, workspaceRoot)) {
+        return `[PROFILE_FORBIDDEN] (profile=standard) Modifying root governance file "${basename(targetPath)}" is blocked in standard security profile.`;
+      }
+    }
+    if (name === "apply_edits") {
+      if (args.verify !== undefined && args.verify !== null && args.verify !== "") {
+        return `[PROFILE_FORBIDDEN] (profile=standard) apply_edits.verify shell execution is disabled in standard security profile.`;
+      }
+      const baseCwd = typeof args.cwd === "string" && args.cwd.trim()
+        ? resolve(workspaceRoot, args.cwd.trim())
+        : workspaceRoot;
+      const edits = Array.isArray(args.edits) ? args.edits : [];
+      for (const e of edits) {
+        if (e && typeof e === "object" && typeof (e as { path?: unknown }).path === "string") {
+          const editPath = resolve(baseCwd, (e as { path: string }).path);
+          if (this.isRootGovernanceFile(editPath, workspaceRoot)) {
+            return `[PROFILE_FORBIDDEN] (profile=standard) Modifying root governance file "${basename(editPath)}" is blocked in standard security profile.`;
+          }
+        }
+      }
+    }
+    return null;
   }
 
   async callTool(
@@ -386,6 +631,13 @@ export class AgyBridge {
       };
     }
 
+    if (this.toolPolicies.get(name) === "deny") {
+      return {
+        content: [{ type: "text", text: `[TOOL_POLICY_DENIED] Tool "${name}" is denied by owner tool policy.` }],
+        isError: true,
+      };
+    }
+
     if (!this.isToolExposed(name)) {
       return {
         content: [{ type: "text", text: `Unknown or disabled tool: ${name}` }],
@@ -394,9 +646,36 @@ export class AgyBridge {
     }
 
     const args = rawArgs ?? {};
+    if (this.writesPaused && !this.isAllowedWhileWritesPaused(name, args)) {
+      return {
+        content: [
+          {
+            type: "text",
+            text: `[WRITES_PAUSED] (423 Locked) Tool "${name}" is blocked because remote writes and command execution are currently paused by the owner. Read-only inspection and task termination remain available.`,
+          },
+        ],
+        isError: true,
+      };
+    }
     const targetEntry = this.resolveTargetSession(mcpSessionId, name, args);
     targetEntry.lastUsedAt = Date.now();
     const callStart = Date.now();
+
+    let resolvedWorkspaceForProfile = targetEntry.workspace;
+    if (typeof args.Workspace === "string" && args.Workspace.trim()) {
+      try {
+        resolvedWorkspaceForProfile = this.lookupWorkspaceProfile(args.Workspace.trim()).workspace;
+      } catch {
+        resolvedWorkspaceForProfile = targetEntry.workspace;
+      }
+    }
+    const profileRejection = this.checkSecurityProfile(name, args, resolvedWorkspaceForProfile);
+    if (profileRejection) {
+      return {
+        content: [{ type: "text", text: profileRejection }],
+        isError: true,
+      };
+    }
 
     const execute = async (): Promise<BridgeToolCallResult> => {
       let outText = "";
@@ -409,6 +688,31 @@ export class AgyBridge {
 
         const wsCtx = this.resolveCallWorkspace(targetEntry, args.Workspace);
         const callPolicy = wsCtx.policy;
+
+        if (this.toolPolicies.get(name) === "ask") {
+          if (!this.hitl) {
+            throw new AgyToolExecutionError(
+              `[TOOL_POLICY_ASK_UNAVAILABLE] Tool "${name}" requires approval (policy=ask), but HITL approval gate is not configured.`,
+            );
+          }
+          const targetHint = typeof args.Path === "string"
+            ? args.Path
+            : typeof args.CommandLine === "string"
+              ? args.CommandLine
+              : typeof args.Url === "string"
+                ? args.Url
+                : name;
+          await this.hitl.checkOrAwaitApproval({
+            tool: name,
+            targetOrCommand: targetHint,
+            cwd: wsCtx.workspace,
+            contentForFingerprint: JSON.stringify(args),
+            summary: `tool_policy(ask) ${name}: ${targetHint.slice(0, 160)}`,
+            holdMs: this.config.holdMs,
+            forceApproval: true,
+            forceReason: `tool policy "${name}" set to ask`,
+          });
+        }
 
         if (name === "read_file") {
           targetEntry.nextStepIndex();
@@ -434,16 +738,16 @@ export class AgyBridge {
               holdMs: this.config.holdMs,
             });
           }
-          const res = executeWriteFile(args, {
+          const res = await executeWriteFile(args, {
             policy: callPolicy,
             onBeforeWrite: (committedPath) => {
+              callOptions?.onBeforeWrite?.(committedPath);
               this.snapshotStore?.captureBeforeWrite({
                 mcpSessionId: targetEntry.mcpSessionId,
                 tool: "write_file",
                 filePath: committedPath,
                 checkpointId: callOptions?.checkpointId,
               });
-              callOptions?.onBeforeWrite?.(committedPath);
             },
           });
           outText = res.text;
@@ -453,26 +757,31 @@ export class AgyBridge {
             ? resolveSafePath(String(args.Path ?? ""), callPolicy)
             : String(args.Path ?? "");
           if (this.hitl) {
-            const targetStr = String(args.Target ?? "");
-            const replStr = String(args.Replacement ?? "");
+            const hasBatchEdits = Array.isArray(args.Edits) && args.Edits.length > 0;
+            const fingerprintContent = hasBatchEdits
+              ? JSON.stringify(args.Edits)
+              : `${String(args.Target ?? "")}\0${String(args.Replacement ?? "")}`;
+            const summary = hasBatchEdits
+              ? `edit_file ${safeTarget} (${(args.Edits as unknown[]).length} edits)`
+              : `edit_file ${safeTarget}: replace ${String(args.Target ?? "").slice(0, 120)} -> ${String(args.Replacement ?? "").slice(0, 120)}`;
             await this.hitl.checkOrAwaitApproval({
               tool: "edit_file",
               targetOrCommand: safeTarget,
-              contentForFingerprint: `${targetStr}\0${replStr}`,
-              summary: `edit_file ${safeTarget}: replace ${targetStr.slice(0, 120)} -> ${replStr.slice(0, 120)}`,
+              contentForFingerprint: fingerprintContent,
+              summary,
               holdMs: this.config.holdMs,
             });
           }
-          const res = executeEditFile(args, {
+          const res = await executeEditFile(args, {
             policy: callPolicy,
             onBeforeWrite: (committedPath) => {
+              callOptions?.onBeforeWrite?.(committedPath);
               this.snapshotStore?.captureBeforeWrite({
                 mcpSessionId: targetEntry.mcpSessionId,
                 tool: "edit_file",
                 filePath: committedPath,
                 checkpointId: callOptions?.checkpointId,
               });
-              callOptions?.onBeforeWrite?.(committedPath);
             },
           });
           outText = res.text;
@@ -491,16 +800,16 @@ export class AgyBridge {
               holdMs: this.config.holdMs,
             });
           }
-          const res = executeMultiEditFile(args, {
+          const res = await executeMultiEditFile(args, {
             policy: callPolicy,
             onBeforeWrite: (committedPath) => {
+              callOptions?.onBeforeWrite?.(committedPath);
               this.snapshotStore?.captureBeforeWrite({
                 mcpSessionId: targetEntry.mcpSessionId,
                 tool: "multi_edit",
                 filePath: committedPath,
                 checkpointId: callOptions?.checkpointId,
               });
-              callOptions?.onBeforeWrite?.(committedPath);
             },
           });
           outText = res.text;
@@ -586,15 +895,78 @@ export class AgyBridge {
           });
           outText = res.content.map((c) => (c.type === "text" ? c.text : "")).join("\n");
           isError = Boolean(res.isError);
+        } else if (name === "manage_plan") {
+          const action = String(args.Action ?? "");
+          if (action === "set") {
+            const rawSteps = Array.isArray(args.Steps)
+              ? args.Steps.map((s) => {
+                  const obj = s as Record<string, unknown>;
+                  return {
+                    title: String(obj.Title ?? ""),
+                    status: String(obj.Status ?? ""),
+                    ...(typeof obj.Note === "string" ? { note: obj.Note } : {}),
+                  };
+                })
+              : undefined;
+            const rawFindings = Array.isArray(args.Findings)
+              ? args.Findings.map((f) => String(f ?? ""))
+              : undefined;
+            const plan = this.planStore.set(targetEntry.mcpSessionId, {
+              ...(typeof args.Goal === "string" ? { goal: args.Goal } : {}),
+              ...(rawSteps !== undefined ? { steps: rawSteps } : {}),
+              ...(rawFindings !== undefined ? { findings: rawFindings } : {}),
+            });
+            outText = `Plan updated.\n\n${formatPlanText(plan)}`;
+          } else if (action === "get") {
+            const plan = this.planStore.get(targetEntry.mcpSessionId);
+            outText = formatPlanText(plan);
+          } else if (action === "clear") {
+            const cleared = this.planStore.clear(targetEntry.mcpSessionId);
+            outText = cleared ? "Execution plan cleared." : "No active execution plan to clear.";
+          } else {
+            throw new AgyToolExecutionError(`Unsupported manage_plan Action: "${action}"`);
+          }
+        } else if (name === "preview_web") {
+          targetEntry.nextStepIndex();
+          const screenshotPath = typeof args.ScreenshotPath === "string" && args.ScreenshotPath.trim().length > 0
+            ? args.ScreenshotPath.trim()
+            : undefined;
+          if (screenshotPath && this.hitl) {
+            const safeTarget = callPolicy
+              ? resolveSafePath(screenshotPath, callPolicy)
+              : screenshotPath;
+            await this.hitl.checkOrAwaitApproval({
+              tool: "write_file",
+              targetOrCommand: safeTarget,
+              contentForFingerprint: `preview_web:screenshot:${String(args.Url ?? "")}:${safeTarget}`,
+              summary: `preview_web screenshot -> ${safeTarget}`,
+              holdMs: this.config.holdMs,
+            });
+          }
+          outText = await this.browserPreview.execute(args as PreviewWebArgs, {
+            policy: callPolicy,
+            withFileWriteLock: (p, fn) => this.withFileWriteLock(p, fn),
+            onBeforeWrite: (committedPath) => {
+              callOptions?.onBeforeWrite?.(committedPath);
+              this.snapshotStore?.captureBeforeWrite({
+                mcpSessionId: targetEntry.mcpSessionId,
+                tool: "preview_web",
+                filePath: committedPath,
+                checkpointId: callOptions?.checkpointId,
+              });
+            },
+          });
         } else {
           throw new AgyToolExecutionError(`unsupported tool: ${name}`);
         }
       } catch (err) {
         isError = true;
         if (err instanceof AgyToolValidationError || err instanceof AgyToolExecutionError) {
-          outText = err.message;
+          outText = redactSecrets(err.message);
         } else {
-          outText = `Encountered error in tool execution: ${err instanceof Error ? err.message : String(err)}`;
+          outText = redactSecrets(
+            `Encountered error in tool execution: ${err instanceof Error ? err.message : String(err)}`,
+          );
         }
       }
 
@@ -742,6 +1114,7 @@ export class AgyBridge {
       if (!entry.hasRunningTasks() && now - entry.lastUsedAt > this.config.sessionIdleTtlMs) {
         this.sessionsByUuid.delete(entry.sessionUuid);
         this.mcpSessions.delete(key);
+        this.planStore.clear(key);
       }
     }
   }

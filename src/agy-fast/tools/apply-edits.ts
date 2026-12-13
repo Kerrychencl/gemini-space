@@ -2812,7 +2812,7 @@ export async function runApplyEdits(
         : 60) * 1000;
     const rawMaxVerifyChars = Number(input.maxVerifyChars ?? 4000);
     const maxVerifyChars = Number.isFinite(rawMaxVerifyChars)
-      ? Math.max(300, Math.min(7_500, Math.trunc(rawMaxVerifyChars)))
+      ? Math.max(300, Math.min(24_000, Math.trunc(rawMaxVerifyChars)))
       : 4000;
 
     const res = await runShellCommandAsync(verifySpec.command, {

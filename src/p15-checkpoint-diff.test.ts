@@ -14,6 +14,7 @@ function initTempGitRepo(dir: string): void {
   const run = (args: string[]) =>
     execFileSync("git", ["-C", dir, ...args], { stdio: ["ignore", "pipe", "pipe"] });
   run(["init"]);
+  run(["config", "core.autocrlf", "false"]);
   run(["config", "user.email", "test@example.com"]);
   run(["config", "user.name", "Test User"]);
   writeFileSync(join(dir, "keep.txt"), "line1\nline2\nline3\n");

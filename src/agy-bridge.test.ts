@@ -68,6 +68,8 @@ test("config schema accepts legacy Synrex keys and defaults refreshTokenGraceSec
     "run_diagnostics",
     "run_command",
     "manage_task",
+    "manage_plan",
+    "preview_web",
     "batch_search",
     "apply_edits",
     "read_slices",
@@ -698,4 +700,93 @@ test("deterministic agy 1.5.10 parity contracts: validation, read_file paginatio
   });
   assert.equal(killAgain.isError, true);
   assert.match((killAgain.content[0] as { text: string }).text, /task is not running \(status: CANCELED\)/);
+});
+
+test("agy 1.5.25 edit_file preserves UTF-8 BOM and supports atomic Edits with conflict detection", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "devspace-edit-1525-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+
+  const workspace = join(root, "ws");
+  const agyHome = join(root, "state");
+  await mkdir(workspace, { recursive: true });
+
+  const bridge = new AgyBridge(
+    {
+      bin: "/nonexistent/agy",
+      workspace,
+      agyHome,
+      modelId: "unused",
+      wireProtocol: "genai",
+      holdMs: 2_500,
+      callTimeoutMs: 10_000,
+      maxTurnsPerSession: 80,
+      sessionIdleTtlMs: 600_000,
+      exposedTools: ["read_file", "write_file", "edit_file"],
+    },
+    {
+      level: "error",
+      format: "json",
+      requests: false,
+      assets: false,
+      toolCalls: false,
+      shellCommands: false,
+      trustProxy: false,
+    },
+  );
+  await bridge.start();
+  t.after(() => bridge.close());
+
+  // 1. UTF-8 BOM preservation + atomic multi-block Edits (with identical entry deduplication)
+  const bomFile = join(workspace, "bom.ts");
+  const utf8Bom = Buffer.from([0xef, 0xbb, 0xbf]);
+  await writeFile(bomFile, Buffer.concat([utf8Bom, Buffer.from("const a = 1;\nconst b = 2;\nconst c = 3;\n", "utf8")]));
+
+  const multiRes = await bridge.callTool("s1", "edit_file", {
+    Path: bomFile,
+    Edits: [
+      { Target: "const a = 1;", Replacement: "const a = 10;" },
+      { Target: "const a = 1;", Replacement: "const a = 10;" }, // exact duplicate is deduplicated
+      { Target: "const c = 3;", Replacement: "const c = 30;" },
+    ],
+  });
+  assert.equal(multiRes.isError, undefined);
+  const rawAfter = await readFile(bomFile);
+  assert.deepEqual(rawAfter.subarray(0, 3), utf8Bom, "UTF-8 BOM must be preserved");
+  assert.equal(rawAfter.subarray(3).toString("utf8"), "const a = 10;\nconst b = 2;\nconst c = 30;\n");
+
+  // 2. Conflict detection: same Target with different Replacement
+  const sameTargetConflict = await bridge.callTool("s1", "edit_file", {
+    Path: bomFile,
+    Edits: [
+      { Target: "const b = 2;", Replacement: "const b = 20;" },
+      { Target: "const b = 2;", Replacement: "const b = 21;" },
+    ],
+  });
+  assert.equal(sameTargetConflict.isError, true);
+  assert.match((sameTargetConflict.content[0] as { text: string }).text, /same Target but different Replacements/);
+
+  // 3. Conflict detection: containment
+  const containConflict = await bridge.callTool("s1", "edit_file", {
+    Path: bomFile,
+    Edits: [
+      { Target: "const b = 2;", Replacement: "const b = 20;" },
+      { Target: "b = 2", Replacement: "b = 99" },
+    ],
+  });
+  assert.equal(containConflict.isError, true);
+  assert.match((containConflict.content[0] as { text: string }).text, /Target is inside edit/);
+
+  // 4. Conflict detection: overlapping ranges
+  const overlapConflict = await bridge.callTool("s1", "edit_file", {
+    Path: bomFile,
+    Edits: [
+      { Target: "const a = 10;\nconst b", Replacement: "X" },
+      { Target: "const b = 2;", Replacement: "Y" },
+    ],
+  });
+  assert.equal(overlapConflict.isError, true);
+  assert.match((overlapConflict.content[0] as { text: string }).text, /overlap/);
+
+  // File on disk must remain untouched after all rejected conflicts
+  assert.equal((await readFile(bomFile)).subarray(3).toString("utf8"), "const a = 10;\nconst b = 2;\nconst c = 30;\n");
 });
