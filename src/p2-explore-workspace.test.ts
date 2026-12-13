@@ -185,7 +185,7 @@ test("P2 explore_workspace composite tool and session-scoped multi-workspace pre
 
     // Verify run_command honors explicit Workspace override without mutating session
     const pwdRes = await bridge.callTool("sess-A", "run_command", {
-      CommandLine: "pwd",
+      CommandLine: process.platform === "win32" ? "[Console]::WriteLine((Get-Location).Path)" : "pwd",
       toolSummary: "Print beta cwd",
       WaitMsBeforeAsync: 5000,
       Workspace: "beta",

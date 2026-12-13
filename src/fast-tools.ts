@@ -14,8 +14,9 @@ import { runWithFastFsSecurity } from "./agy-fast/utils/fs-utils.js";
 import type { CheckpointStore } from "./checkpoint-store.js";
 import type { ShellSandboxConfig } from "./config.js";
 import type { HitlGate } from "./hitl-gate.js";
+import { compactCommandOutput } from "./output-compactor.js";
 import { cleanGeminiToolSchema } from "./schema-clean.js";
-import { redactSecrets, resolveSafePath, type PathGuardPolicy } from "./security.js";
+import { containsRedactedMarker, redactSecrets, resolveSafePath, type PathGuardPolicy } from "./security.js";
 import type { SnapshotStore } from "./snapshot-store.js";
 
 export const FAST_TOOL_NAMES = [
@@ -49,7 +50,7 @@ const DEFINITIONS: RawFastDefinition[] = [
   {
     name: "batch_search",
     description:
-      "Parallel search in one call: literal text, regex, fuzzy paths, glob (*/{a,b}, no |), read-only git. path rel/abs file/dir; glob filters text/regex; fileType lang/ext (text/regex/fuzzy). multiline spans lines (dot too); count/file=lines or multiline occurrences. Defaults: outputMode=content, caseSensitive=true, contextLines=0, maxResults=40, maxChars=8500 (8800B UTF-8 max); glob sortBy=path (mtime newest).",
+      "Parallel search in one call: literal text, regex, fuzzy paths, glob (*/{a,b}, no |), read-only git. path rel/abs file/dir; glob filters text/regex; fileType lang/ext (text/regex/fuzzy). multiline spans lines (dot too); count/file=lines or multiline occurrences. Defaults: outputMode=content, caseSensitive=true, contextLines=0, maxResults=40, maxChars=24000 (32768B UTF-8 max); glob sortBy=path (mtime newest).",
     inputSchema: {
       type: "object",
       properties: {
@@ -77,7 +78,7 @@ const DEFINITIONS: RawFastDefinition[] = [
             required: ["type", "pattern"],
           },
         },
-        maxChars: { type: "integer", minimum: 500, maximum: 8800 },
+        maxChars: { type: "integer", minimum: 500, maximum: 32768 },
       },
       required: ["queries"],
     },
@@ -122,7 +123,7 @@ const DEFINITIONS: RawFastDefinition[] = [
         bestEffort: { type: "boolean" },
         verify: { type: "string" },
         verifyTimeoutSec: { type: "integer", minimum: 1, maximum: MCP_CALL_BUDGET_SEC },
-        maxVerifyChars: { type: "integer", minimum: 300, maximum: 7500 },
+        maxVerifyChars: { type: "integer", minimum: 300, maximum: 24000 },
       },
       required: ["edits"],
     },
@@ -130,7 +131,7 @@ const DEFINITIONS: RawFastDefinition[] = [
   {
     name: "read_slices",
     description:
-      "Batch symbol outlines (TS/JS/HTML/Vue/Svelte/CSS/Py/GDScript/Go/Rust/Java/MD/JSON/YAML; max 40 files) plus small <=120-line slices. For >150 known lines, prefer parallel read_file(StartLine, EndLine). slices: 1-based inclusive [start,end]; lineRanges: 'path:start-end,s2-e2'. maxChars default 8500; 8800 UTF-8 bytes total.",
+      "Batch symbol outlines (TS/JS/HTML/Vue/Svelte/CSS/Py/GDScript/Go/Rust/Java/MD/JSON/YAML; max 40 files) plus small <=120-line slices. For >150 known lines, prefer parallel read_file(StartLine, EndLine). slices: 1-based inclusive [start,end]; lineRanges: 'path:start-end,s2-e2'. maxChars default 24000; 32768 UTF-8 bytes total.",
     inputSchema: {
       type: "object",
       properties: {
@@ -154,28 +155,28 @@ const DEFINITIONS: RawFastDefinition[] = [
           },
         },
         lineRanges: { type: "array", maxItems: 30, items: { type: "string" } },
-        maxChars: { type: "integer", minimum: 1000, maximum: 8800 },
+        maxChars: { type: "integer", minimum: 1000, maximum: 32768 },
       },
     },
   },
   {
     name: "quick_outline",
     description:
-      "Symbol/section line-range outlines for large files (TS/JS/HTML/Vue/Svelte/CSS/Py/GDScript/Go/Rust/Java/MD/JSON/YAML; max 40) before ranged read_file(StartLine, EndLine). maxChars default 8500; 8800 UTF-8 bytes total.",
+      "Symbol/section line-range outlines for large files (TS/JS/HTML/Vue/Svelte/CSS/Py/GDScript/Go/Rust/Java/MD/JSON/YAML; max 40) before ranged read_file(StartLine, EndLine). maxChars default 24000; 32768 UTF-8 bytes total.",
     inputSchema: {
       type: "object",
       properties: {
         cwd: CWD_PROP,
         Workspace: WORKSPACE_PROP,
         paths: { type: "array", minItems: 1, maxItems: 40, items: { type: "string" } },
-        maxChars: { type: "integer", minimum: 1000, maximum: 8800 },
+        maxChars: { type: "integer", minimum: 1000, maximum: 32768 },
       },
       required: ["paths"],
     },
   },
   {
     name: "run_checks",
-    description: `Run >=2 independent non-interactive shell commands concurrently (typecheck, lint, tests) inside the sandbox. outputMode 'compact' (default) hides passing logs, keeps failures; 'full' keeps passing stdout. concurrency default 4. Shared ${MCP_CALL_BUDGET_SEC}s budget per call; commands that cannot start in time are marked not run. command.cwd overrides cwd; name is a label. maxChars default 8000; 8800 UTF-8 bytes total.`,
+    description: `Run >=2 independent non-interactive shell commands concurrently (typecheck, lint, tests) inside the sandbox. outputMode 'compact' (default) hides passing logs, keeps failures; 'full' keeps passing stdout. concurrency default 4. Shared ${MCP_CALL_BUDGET_SEC}s budget per call; commands that cannot start in time are marked not run. command.cwd overrides cwd; name is a label. maxChars default 24000; 32768 UTF-8 bytes total.`,
     inputSchema: {
       type: "object",
       properties: {
@@ -199,19 +200,26 @@ const DEFINITIONS: RawFastDefinition[] = [
         concurrency: { type: "integer", minimum: 1, maximum: 8 },
         timeoutSec: { type: "integer", minimum: 1, maximum: MCP_CALL_BUDGET_SEC },
         outputMode: { type: "string", enum: ["compact", "full"] },
-        maxChars: { type: "integer", minimum: 500, maximum: 8800 },
+        maxChars: { type: "integer", minimum: 500, maximum: 32768 },
+        Compact: {
+          type: "boolean",
+          description: "When true (default), applies framework-aware log compaction to verbose check output.",
+        },
       },
       required: ["commands"],
     },
   },
 ];
 
+let cachedFastDefinitions: ExposedMcpTool[] | undefined;
+
 export function fastToolDefinitions(): ExposedMcpTool[] {
-  return DEFINITIONS.map((d) => ({
+  cachedFastDefinitions ??= DEFINITIONS.map((d) => ({
     name: d.name,
     description: d.description,
     inputSchema: cleanGeminiToolSchema(d.inputSchema),
   }));
+  return cachedFastDefinitions;
 }
 
 export function isFastTool(name: string): name is FastToolName {
@@ -334,6 +342,8 @@ export async function executeFastTool(
   }
 
   if (name === "run_checks") {
+    const useCompact = args.Compact !== false;
+    delete args.Compact;
     const commands = Array.isArray(args.commands) ? args.commands : [];
     for (const item of commands) {
       if (!item || typeof item !== "object") continue;
@@ -355,8 +365,18 @@ export async function executeFastTool(
     const res = await runWithFastExecSandbox(ctx.sandbox, () =>
       runWithFastFsSecurity(fsSecCtx, () => runChecks(args as unknown as RunChecksInput)),
     );
+    let finalText = redactSecrets(res.text);
+    if (useCompact && finalText.length > 0) {
+      const compacted = compactCommandOutput(finalText, "", {
+        exitCode: res.isError ? 1 : 0,
+        maxChars: typeof args.maxChars === "number" ? args.maxChars : 24_000,
+      });
+      if (compacted.compacted && compacted.savedPct > 0) {
+        finalText = `[compacted: ${compacted.framework}, ${compacted.originalChars} -> ${compacted.compactedChars} chars, saved ${compacted.savedPct}%]\n${compacted.summary}`;
+      }
+    }
     return {
-      content: [{ type: "text", text: redactSecrets(res.text) }],
+      content: [{ type: "text", text: finalText }],
       ...(res.isError ? { isError: true } : {}),
     };
   }
@@ -365,9 +385,29 @@ export async function executeFastTool(
   const edits = Array.isArray(args.edits) ? args.edits : [];
   const targetPaths: string[] = [];
   for (const e of edits) {
-    if (e && typeof e === "object" && typeof (e as { path?: unknown }).path === "string" && (e as { path: string }).path.trim()) {
-      const guarded = guardPath((e as { path: string }).path, safeCwd, ctx.policy, false);
-      targetPaths.push(guarded);
+    if (e && typeof e === "object") {
+      const editObj = e as { path?: unknown; hunks?: unknown };
+      if (typeof editObj.path === "string" && editObj.path.trim()) {
+        const guarded = guardPath(editObj.path, safeCwd, ctx.policy, false);
+        targetPaths.push(guarded);
+      }
+      if (Array.isArray(editObj.hunks)) {
+        for (const h of editObj.hunks) {
+          if (h && typeof h === "object" && typeof (h as { target?: unknown }).target === "string") {
+            if (containsRedactedMarker((h as { target: string }).target)) {
+              return {
+                content: [
+                  {
+                    type: "text",
+                    text: "apply_edits blocked: hunk target contains a secret redaction placeholder ([REDACTED:...]). Direct replacement of redacted secrets is disallowed; adjust target to exclude the redacted line.",
+                  },
+                ],
+                isError: true,
+              };
+            }
+          }
+        }
+      }
     }
   }
 
@@ -429,13 +469,13 @@ export async function executeFastTool(
           }
         }
         for (const p of [...new Set(targetPaths)]) {
+          ctx.onBeforeWrite?.(p);
           ctx.snapshotStore?.captureBeforeWrite({
             mcpSessionId: ctx.mcpSessionId,
             tool: "apply_edits",
             filePath: p,
             checkpointId: batchCkptId,
           });
-          ctx.onBeforeWrite?.(p);
         }
         return execApply();
       });

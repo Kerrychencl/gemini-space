@@ -1,5 +1,8 @@
-import { execFileSync, spawn, type ChildProcess } from "node:child_process";
+import { execFile, execFileSync, spawn, type ChildProcess } from "node:child_process";
 import { existsSync } from "node:fs";
+import { promisify } from "node:util";
+
+const execFileAsync = promisify(execFile);
 
 export interface SpawnShellOptions {
   uid?: number;
@@ -26,8 +29,18 @@ cmd = sys.argv[1]
 master_fd, slave_fd = pty.openpty()
 fcntl.ioctl(slave_fd, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 80, 0, 0))
 
+wake_r, wake_w = os.pipe()
+os.set_blocking(wake_r, False)
+os.set_blocking(wake_w, False)
+signal.signal(signal.SIGCHLD, lambda s, f: None)
+signal.set_wakeup_fd(wake_w, warn_on_full_buffer=False)
+
 pid = os.fork()
 if pid == 0:
+    signal.set_wakeup_fd(-1)
+    signal.signal(signal.SIGCHLD, signal.SIG_DFL)
+    os.close(wake_r)
+    os.close(wake_w)
     os.close(master_fd)
     os.setsid()
     try:
@@ -73,11 +86,16 @@ while master_open:
                 break
         except ChildProcessError:
             break
-    rlist = [master_fd] + ([0] if stdin_open else [])
+    rlist = [master_fd, wake_r] + ([0] if stdin_open else [])
     try:
-        ready, _, _ = select.select(rlist, [], [], 0.05)
+        ready, _, _ = select.select(rlist, [], [], 1.0)
     except InterruptedError:
         continue
+    if wake_r in ready:
+        try:
+            os.read(wake_r, 1024)
+        except OSError:
+            pass
     if master_fd in ready:
         try:
             data = os.read(master_fd, 16384)
@@ -100,10 +118,11 @@ while master_open:
         except OSError:
             stdin_open = False
 
-try:
-    os.close(master_fd)
-except OSError:
-    pass
+for fd in (master_fd, wake_r, wake_w):
+    try:
+        os.close(fd)
+    except OSError:
+        pass
 
 if reaped_status is None:
     _, status = os.waitpid(pid, 0)
@@ -120,24 +139,28 @@ os._exit(os.WEXITSTATUS(status))
 `.trim();
 
 let cachedPythonBin: string | null | undefined;
+let pythonBinProbe: Promise<string | null> | undefined;
 
-function detectPythonPtyBin(): string | null {
+async function detectPythonPtyBin(): Promise<string | null> {
   if (cachedPythonBin !== undefined) return cachedPythonBin;
   if (process.platform === "win32") {
     cachedPythonBin = null;
     return null;
   }
-  for (const candidate of ["/usr/bin/python3", "python3"]) {
-    try {
-      execFileSync(candidate, ["-c", "import pty"], { stdio: "ignore", timeout: 1_500 });
-      cachedPythonBin = candidate;
-      return candidate;
-    } catch {
-      // try next
+  pythonBinProbe ??= (async () => {
+    for (const candidate of ["/usr/bin/python3", "python3"]) {
+      try {
+        await execFileAsync(candidate, ["-c", "import pty"], { timeout: 1_500 });
+        cachedPythonBin = candidate;
+        return candidate;
+      } catch {
+        // try next
+      }
     }
-  }
-  cachedPythonBin = null;
-  return null;
+    cachedPythonBin = null;
+    return null;
+  })();
+  return pythonBinProbe;
 }
 
 interface NodePtyProcess {
@@ -227,16 +250,44 @@ function collectDescendantPidsPosix(rootPid: number): number[] {
   return found;
 }
 
-export function killWindowsProcessTree(pid: number | undefined): void {
-  if (!pid || !Number.isInteger(pid) || pid <= 0) return;
+export interface WindowsKillTreeDeps {
+  execTaskkill?: (file: string, args: string[], options: { stdio: "ignore"; windowsHide: boolean; timeout: number }) => void;
+  killProcess?: (pid: number, signal?: NodeJS.Signals | number) => void;
+}
+
+export function buildWindowsTaskkillArgs(pid: number): string[] {
+  return ["/PID", String(pid), "/T", "/F"];
+}
+
+export function killWindowsProcessTree(
+  pid: number | undefined,
+  deps?: WindowsKillTreeDeps,
+): { attempted: boolean; usedFallback: boolean } {
+  if (!pid || !Number.isInteger(pid) || pid <= 0) {
+    return { attempted: false, usedFallback: false };
+  }
+  const runTaskkill = deps?.execTaskkill ?? ((file, args, opts) => {
+    execFileSync(file, args, opts);
+  });
+  const fallbackKill = deps?.killProcess ?? ((targetPid, sig) => {
+    process.kill(targetPid, sig);
+  });
+
   try {
-    execFileSync("taskkill", ["/T", "/F", "/PID", String(pid)], {
+    runTaskkill("taskkill", buildWindowsTaskkillArgs(pid), {
       stdio: "ignore",
       windowsHide: true,
       timeout: 3_000,
     });
+    return { attempted: true, usedFallback: false };
   } catch {
-    // Ignore errors such as exit code 128 when the process has already exited
+    // Fallback if taskkill is unavailable or timed out (absorbs ESRCH / exit code 128)
+    try {
+      fallbackKill(pid, "SIGKILL");
+      return { attempted: true, usedFallback: true };
+    } catch {
+      return { attempted: true, usedFallback: true };
+    }
   }
 }
 
@@ -487,7 +538,7 @@ export async function spawnShellCommand(
     return wrapChildProcessHandle(proc, false);
   }
 
-  const pyBin = detectPythonPtyBin();
+  const pyBin = await detectPythonPtyBin();
   if (pyBin) {
     const spec = buildPosixSpawnSpec(pyBin, ["-c", PYTHON_PTY_SHIM, commandLine], options?.uid, options?.gid);
     const proc = spawn(spec.bin, spec.args, {

@@ -3,7 +3,8 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
-import { HitlGate } from "./hitl-gate.js";
+import { devspaceConfigSchema } from "./config-schema.js";
+import { extractCommandExecutables, HitlGate } from "./hitl-gate.js";
 
 test("HitlGate detects dangerous commands, protected git branches, and protectedWritePaths", () => {
   const stateDir = mkdtempSync(join(tmpdir(), "devspace-hitl-"));
@@ -94,6 +95,55 @@ test("HitlGate redacts summary, times out to pending, and enforces atomic one-ti
 
     // Second retry with same fingerprint must require a new approval
     await assert.rejects(() => gate.checkOrAwaitApproval(req), /HITL approval required \(pending\)/);
+  } finally {
+    gate.close();
+    rmSync(stateDir, { recursive: true, force: true });
+  }
+});
+
+test("HitlGate command segment parser avoids format/dd flag false positives while catching chained disk tools", () => {
+  assert.deepEqual(extractCommandExecutables("git log --format='%h %s'"), ["git"]);
+  assert.deepEqual(extractCommandExecutables("prettier --format src/index.ts"), ["prettier"]);
+  assert.deepEqual(extractCommandExecutables('echo "mkfs.ext4 /dev/sdb && dd if=/dev/zero"'), ["echo"]);
+  assert.deepEqual(extractCommandExecutables("echo ok && dd if=/dev/zero of=/tmp/x"), ["echo", "dd"]);
+  assert.deepEqual(extractCommandExecutables("FOO=1 env sudo mkfs.ext4 /dev/sdb"), ["mkfs.ext4"]);
+  assert.deepEqual(extractCommandExecutables("format.exe C:"), ["format"]);
+
+  const stateDir = mkdtempSync(join(tmpdir(), "devspace-hitl-seg-"));
+  const defaultHitl = devspaceConfigSchema.parse({
+    server: { publicBaseUrl: "https://example.ts.net" },
+  }).security.hitl;
+  const gate = new HitlGate(stateDir, defaultHitl);
+  try {
+    // Safe commands with 'format' / 'dd' / 'mkfs' in arguments or quotes must NOT be blocked
+    assert.equal(gate.isHighRisk({ tool: "run_command", targetOrCommand: "git log --format='%h %s'" }), null);
+    assert.equal(gate.isHighRisk({ tool: "run_command", targetOrCommand: "prettier --format src/index.ts" }), null);
+    assert.equal(
+      gate.isHighRisk({ tool: "run_command", targetOrCommand: 'echo "mkfs.ext4 /dev/sdb && dd if=/dev/zero"' }),
+      null,
+    );
+    assert.equal(
+      gate.isHighRisk({ tool: "run_command", targetOrCommand: "echo 'format C: && diskpart'" }),
+      null,
+    );
+
+    // Real dangerous primary executables (including chained or wrapped) MUST be blocked
+    assert.match(
+      gate.isHighRisk({ tool: "run_command", targetOrCommand: "echo ok && dd if=/dev/zero of=/tmp/x" }) ?? "",
+      /matched high-risk executable "dd"/,
+    );
+    assert.match(
+      gate.isHighRisk({ tool: "run_command", targetOrCommand: "sudo mkfs.ext4 /dev/sdb" }) ?? "",
+      /matched high-risk executable "mkfs\.ext4"/,
+    );
+    assert.match(
+      gate.isHighRisk({ tool: "run_command", targetOrCommand: "format C:" }) ?? "",
+      /matched high-risk executable "format"/,
+    );
+    assert.match(
+      gate.isHighRisk({ tool: "run_command", targetOrCommand: "FOO=bar nohup diskpart /s script.txt" }) ?? "",
+      /matched high-risk executable "diskpart"/,
+    );
   } finally {
     gate.close();
     rmSync(stateDir, { recursive: true, force: true });

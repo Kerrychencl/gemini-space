@@ -1,6 +1,7 @@
 import { existsSync } from "node:fs";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
+import { SECURITY_PROFILES, TOOL_POLICIES, type SecurityProfile, type ToolPolicy } from "./config-schema.js";
 import type { LoggingConfig } from "./logger.js";
 import type { OAuthConfig } from "./oauth-provider.js";
 import { expandHomePath } from "./path-utils.js";
@@ -69,7 +70,11 @@ export interface WorkspaceProfileConfig {
   allowedRoots: string[];
 }
 
+export { SECURITY_PROFILES, TOOL_POLICIES, type SecurityProfile, type ToolPolicy };
+
 export interface SecurityConfig {
+  profile?: SecurityProfile;
+  toolPolicies?: Record<string, ToolPolicy>;
   allowedRoots: string[];
   readOnlyAllowedRoots?: string[];
   deniedPaths: string[];
@@ -82,6 +87,35 @@ export interface CodeModeConfig {
   allowFetch: boolean;
   memoryLimitMb: number;
   timeoutMs: number;
+}
+
+export interface McpHubServerConfig {
+  id: string;
+  command: string;
+  args?: string[];
+  cwd?: string;
+  env?: Record<string, string>;
+  mode?: "direct" | "catalog";
+  readOnly?: boolean;
+  enabled?: boolean;
+  timeoutMs?: number;
+}
+
+export interface McpHubConfig {
+  enabled: boolean;
+  maxBlockBytes?: number;
+  maxTotalBytes?: number;
+  servers: McpHubServerConfig[];
+}
+
+export interface BrowserConfig {
+  enabled: boolean;
+  allowedLoopbackPorts: number[];
+  blockedHosts: string[];
+  timeoutMs: number;
+  idleCloseMs: number;
+  maxTextChars: number;
+  executablePath: string | null;
 }
 
 export interface ServerConfig {
@@ -99,6 +133,8 @@ export interface ServerConfig {
   security: SecurityConfig;
   diagnostics?: DiagnosticsConfig;
   workspaces?: Record<string, WorkspaceProfileConfig>;
+  mcpHub?: McpHubConfig;
+  browser?: BrowserConfig;
   ui: { enabled: boolean };
   activity: { enabled: boolean; maxCalls: number };
   logging: LoggingConfig;
@@ -209,6 +245,8 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): ServerConfig {
       timeoutMs: stored.codeMode.timeoutMs,
     },
     security: {
+      profile: parseSecurityProfile(env.DEVSPACE_SECURITY_PROFILE) ?? stored.security.profile,
+      toolPolicies: { ...stored.security.toolPolicies },
       allowedRoots: Array.from(
         new Set([
           workspace,
@@ -256,6 +294,35 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): ServerConfig {
         },
       ]),
     ),
+    mcpHub: {
+      enabled: stored.mcpHub.enabled,
+      maxBlockBytes: stored.mcpHub.maxBlockBytes,
+      maxTotalBytes: stored.mcpHub.maxTotalBytes,
+      servers: stored.mcpHub.servers.map((srv) => ({
+        id: srv.id,
+        command: srv.command,
+        args: srv.args,
+        ...(srv.cwd ? { cwd: resolve(expandHomePath(srv.cwd)) } : {}),
+        env: srv.env,
+        mode: srv.mode,
+        readOnly: srv.readOnly,
+        enabled: srv.enabled,
+        timeoutMs: srv.timeoutMs,
+      })),
+    },
+    browser: {
+      enabled: env.DEVSPACE_BROWSER_ENABLED === "0"
+        ? false
+        : env.DEVSPACE_BROWSER_ENABLED === "1"
+          ? true
+          : stored.browser.enabled,
+      allowedLoopbackPorts: stored.browser.allowedLoopbackPorts,
+      blockedHosts: stored.browser.blockedHosts,
+      timeoutMs: stored.browser.timeoutMs,
+      idleCloseMs: stored.browser.idleCloseMs,
+      maxTextChars: stored.browser.maxTextChars,
+      executablePath: env.DEVSPACE_BROWSER_EXECUTABLE?.trim() || stored.browser.executablePath,
+    },
     ui: {
       enabled: stored.ui.enabled,
     },
@@ -308,6 +375,17 @@ function localPublicBaseUrl(host: string, port: number): string {
     ? `[${publicHost}]`
     : publicHost;
   return `http://${formattedHost}:${port}`;
+}
+
+function parseSecurityProfile(value: string | undefined): SecurityProfile | undefined {
+  const trimmed = value?.trim().toLowerCase();
+  if (!trimmed) return undefined;
+  if ((SECURITY_PROFILES as readonly string[]).includes(trimmed)) {
+    return trimmed as SecurityProfile;
+  }
+  throw new Error(
+    `Invalid DEVSPACE_SECURITY_PROFILE "${value}". Expected one of: ${SECURITY_PROFILES.join(", ")}`,
+  );
 }
 
 function parseOptionalPositiveInt(raw: string | undefined): number | undefined {

@@ -53,6 +53,15 @@ export function migrateDatabase(sqlite: SqliteDatabase): void {
       create index if not exists oauth_refresh_tokens_expires_at_idx
         on oauth_refresh_tokens(expires_at);
 
+      create table if not exists oauth_pairing_codes (
+        code_hash text primary key,
+        expires_at integer not null,
+        created_at integer not null
+      );
+
+      create index if not exists oauth_pairing_codes_created_at_idx
+        on oauth_pairing_codes(created_at desc);
+
       create table if not exists mcp_activity_calls (
         id integer primary key autoincrement,
         created_at text not null,
@@ -127,6 +136,25 @@ export function migrateDatabase(sqlite: SqliteDatabase): void {
     if (!activityCols.some((c) => c.name === "output_bytes")) {
       sqlite.exec("alter table mcp_activity_calls add column output_bytes integer not null default 0");
     }
+
+    const refreshCols = sqlite
+      .prepare("pragma table_info(oauth_refresh_tokens)")
+      .all() as Array<{ name: string }>;
+    if (!refreshCols.some((c) => c.name === "family_id")) {
+      sqlite.exec("alter table oauth_refresh_tokens add column family_id text not null default ''");
+    }
+    if (!refreshCols.some((c) => c.name === "rotated_at")) {
+      sqlite.exec("alter table oauth_refresh_tokens add column rotated_at integer not null default 0");
+    }
+    sqlite.exec("create index if not exists idx_oauth_tokens_family on oauth_refresh_tokens(family_id)");
+
+    const accessCols = sqlite
+      .prepare("pragma table_info(oauth_access_tokens)")
+      .all() as Array<{ name: string }>;
+    if (!accessCols.some((c) => c.name === "family_id")) {
+      sqlite.exec("alter table oauth_access_tokens add column family_id text not null default ''");
+    }
+    sqlite.exec("create index if not exists idx_oauth_access_tokens_family on oauth_access_tokens(family_id)");
 
     const hasOAuthMigration = sqlite
       .prepare("select 1 from devspace_schema_migrations where version = 2")

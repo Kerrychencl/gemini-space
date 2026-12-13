@@ -1,13 +1,23 @@
-import { appendFileSync, mkdirSync, writeFileSync } from "node:fs";
+import { createWriteStream, mkdirSync, writeFileSync, type WriteStream } from "node:fs";
+import { mkdir } from "node:fs/promises";
+import { constants as osConstants } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import {
   AgyToolExecutionError,
-  formatAgyTimestamp,
   formatAgyUtcTimestamp,
 } from "./agy-tool-schemas.js";
 import type { ShellSandboxConfig } from "./config.js";
-import { spawnShellCommand, type SpawnedCommandHandle } from "./pty-provider.js";
+import {
+  buildWindowsTaskkillArgs,
+  killWindowsProcessTree,
+  spawnShellCommand,
+  type SpawnedCommandHandle,
+  type WindowsKillTreeDeps,
+} from "./pty-provider.js";
+
+export { buildWindowsTaskkillArgs, killWindowsProcessTree, type WindowsKillTreeDeps };
+import { compactCommandOutput } from "./output-compactor.js";
 import { redactSecrets, resolveSafePath, type PathGuardPolicy } from "./security.js";
 
 const MAX_TOOL_OUTPUT_BYTES = 10_240;
@@ -46,18 +56,17 @@ function trimTailUtf8(buf: Buffer, maxBytes: number): string {
 }
 
 /**
- * Truncates formatted tool output exceeding 10,240 bytes using `agy 1.5.10`'s exact middle-cut formula
+ * Truncates formatted tool output exceeding 10,240 bytes using `agy 1.5.25`'s exact middle-cut formula
  * and saves the full output to `outputTxtPath`.
  */
 export function truncateAndPersistOutput(fullText: string, outputTxtPath: string): string {
   const fullBuf = Buffer.from(fullText, "utf8");
-  mkdirSync(join(outputTxtPath, ".."), { recursive: true });
-  writeFileSync(outputTxtPath, fullBuf);
-
   const totalBytes = fullBuf.length;
   if (totalBytes <= MAX_TOOL_OUTPUT_BYTES) {
     return fullText;
   }
+  mkdirSync(join(outputTxtPath, ".."), { recursive: true });
+  writeFileSync(outputTxtPath, fullBuf);
 
   const fileUri = encodeFileUri(outputTxtPath);
   const prefix =
@@ -189,13 +198,33 @@ export function buildCommandEnv(
   };
 }
 
-function formatCompletedCommandBody(exitCode: number, cleanOutput: string, includeTimestamps?: { created: string; completed: string }): string {
-  const header = includeTimestamps
-    ? `Created At: ${includeTimestamps.created}\nCompleted At: ${includeTimestamps.completed}\n`
-    : "";
+function formatCompletedCommandBody(exitCode: number, cleanOutput: string): string {
   const payload =
     cleanOutput.length > 0 ? `Command output:\n${cleanOutput}` : "No output from the command.";
-  return `${header}Command exited with code ${exitCode}.\n\n${payload}`;
+  return `Command exited with code ${exitCode}.\n\n${payload}`;
+}
+
+function assertUint64(value: number, field: string): void {
+  if (Number.isSafeInteger(value) && value >= 0) return;
+  throw new AgyToolExecutionError(
+    `run_command: invalid arguments: json: cannot unmarshal number ${value} into Go struct field asyncRunCommandWithSandboxArgs.${field} of type uint64`,
+  );
+}
+
+const PURE_SLEEP_COMMAND_RE =
+  /^\s*(?:sleep\s+[\d.]+[smhd]?|Start-Sleep(?:\s+(?:-Seconds|-Milliseconds|-s|-m))?\s+[\d.]+|timeout\s+\/t\s+\d+(?:\s+\/nobreak)?|ping\s+-n\s+\d+\s+127\.0\.0\.1\s*>\s*nul)\s*;?\s*$/i;
+
+function formatCompactedOutput(
+  cleanOut: string,
+  commandLine: string,
+  exitCode: number,
+): string {
+  const result = compactCommandOutput(cleanOut, "", {
+    command: commandLine,
+    exitCode,
+  });
+  const header = `[compacted: ${result.framework}, ${result.originalChars} -> ${result.compactedChars} chars, saved ${result.savedPct}%]`;
+  return result.summary.length > 0 ? `${header}\n${result.summary}` : header;
 }
 
 export async function executeRunCommand(
@@ -209,12 +238,22 @@ export async function executeRunCommand(
   if (commandLine === "") {
     throw new AgyToolExecutionError("run_command: CommandLine is required");
   }
+  if (PURE_SLEEP_COMMAND_RE.test(commandLine)) {
+    throw new AgyToolExecutionError(
+      `run_command: pure sleep/wait command ("${commandLine.trim()}") is blocked. Use manage_task with Action "status" on your running task to wait without spawning an idle shell.`,
+    );
+  }
+  const useCompact = args.Compact === true;
   const safeCwd = policy
     ? resolveSafePath(ctx.workspace, policy, { allowRelative: true })
     : ctx.workspace;
   const toolSummary = String(args.toolSummary ?? "");
   const isDaemon = args.IsDaemon === true;
   const waitMsRaw = typeof args.WaitMsBeforeAsync === "number" ? args.WaitMsBeforeAsync : 5_000;
+  if (typeof args.NotificationTimeoutSeconds === "number") {
+    assertUint64(args.NotificationTimeoutSeconds, "NotificationTimeoutSeconds");
+  }
+  assertUint64(waitMsRaw, "WaitMsBeforeAsync");
   const agyClampedWaitMs = Math.min(10_000, Math.max(500, waitMsRaw));
   const wantsServerHold = !isDaemon && waitMsRaw > 500;
   const effectiveWaitMs = wantsServerHold ? Math.max(agyClampedWaitMs, holdMs) : agyClampedWaitMs;
@@ -231,11 +270,13 @@ export async function executeRunCommand(
     String(stepIndex),
     "output.txt",
   );
-  mkdirSync(tasksDir, { recursive: true });
+  await mkdir(tasksDir, { recursive: true });
   const logPath = join(tasksDir, `task-${stepIndex}.log`);
-  writeFileSync(logPath, "");
+  const logStream: WriteStream = createWriteStream(logPath, { flags: "w" });
+  logStream.on("error", () => {
+    // ignore disk errors after teardown
+  });
 
-  const createdLocal = formatAgyTimestamp();
   const startUtc = formatAgyUtcTimestamp();
   const env = buildCommandEnv(safeCwd, sandbox);
   const proc = await spawnShellCommand(commandLine, safeCwd, env, sandbox ? {
@@ -269,17 +310,18 @@ export async function executeRunCommand(
   };
   ctx.tasksByStep.set(stepIndex, record);
 
+  const MAX_IN_MEMORY_OUTPUT_BYTES = 16 * 1024 * 1024; // 16 MiB cap to prevent OOM on runaway logs
   const onChunk = (chunk: Buffer) => {
     const cleaned = stripAnsiAndDecode(chunk);
     if (cleaned.length === 0) return;
     const cleanBuf = Buffer.from(cleaned, "utf8");
-    record.cleanChunks.push(cleanBuf);
-    record.cleanByteLength += cleanBuf.length;
+    if (record.cleanByteLength < MAX_IN_MEMORY_OUTPUT_BYTES) {
+      record.cleanChunks.push(cleanBuf);
+      record.cleanByteLength += cleanBuf.length;
+    }
     record.lastProgressMs = Date.now();
-    try {
-      appendFileSync(logPath, cleanBuf);
-    } catch {
-      // ignore disk errors after teardown
+    if (!logStream.destroyed && !logStream.writableEnded) {
+      logStream.write(cleanBuf);
     }
   };
 
@@ -316,10 +358,10 @@ export async function executeRunCommand(
       if (typeof code === "number") {
         record.exitCode = code;
       } else if (signal) {
-        record.exitCode = 128;
+        record.exitCode = 128 + (osConstants.signals[signal] ?? 0);
       }
 
-      if (record.backgrounded) {
+      if (record.backgrounded && !record.isDaemon) {
         const tsUtc = formatAgyUtcTimestamp();
         if (record.status === "CANCELED") {
           ctx.pushNotice({
@@ -330,17 +372,21 @@ export async function executeRunCommand(
           });
         } else {
           const cleanOut = redactSecrets(Buffer.concat(record.cleanChunks).toString("utf8"));
-          const rawBody = formatCompletedCommandBody(record.exitCode, cleanOut);
+          const finalOut = useCompact
+            ? formatCompactedOutput(cleanOut, commandLine, record.exitCode)
+            : cleanOut;
+          const rawBody = formatCompletedCommandBody(record.exitCode, finalOut);
           const truncatedBody = truncateAndPersistOutput(rawBody, record.stepOutputPath);
           ctx.pushNotice({
             ts: tsUtc,
             sender: record.taskId,
-            text: `Task id "${record.taskId}" finished with result:\n${truncatedBody}\nLog: ${record.logUri}`,
+            text: `Task id "${record.taskId}" finished with result:\nDuration: ${formatGoStyleDurationSeconds(Date.now() - Date.parse(record.startTimeIsoUtc))}\n${truncatedBody}\nLog: ${record.logUri}`,
             delivered: false,
           });
         }
       }
 
+      logStream.end();
       for (const w of [...record.waiters]) w();
       record.waiters.clear();
       resolveExit();
@@ -360,12 +406,11 @@ export async function executeRunCommand(
     if (record.status === "CANCELED") {
       return { text: "Tool execution was canceled", isError: true };
     }
-    const completedLocal = formatAgyTimestamp();
     const cleanOut = redactSecrets(Buffer.concat(record.cleanChunks).toString("utf8"));
-    const fullFormatted = formatCompletedCommandBody(record.exitCode, cleanOut, {
-      created: createdLocal,
-      completed: completedLocal,
-    });
+    const finalOut = useCompact
+      ? formatCompactedOutput(cleanOut, commandLine, record.exitCode)
+      : cleanOut;
+    const fullFormatted = formatCompletedCommandBody(record.exitCode, finalOut);
     return {
       text: truncateAndPersistOutput(fullFormatted, record.stepOutputPath),
     };
@@ -374,6 +419,23 @@ export async function executeRunCommand(
   // Transition to background task
   record.backgrounded = true;
   ctx.tasksByStep.set(stepIndex, record);
+
+  const notificationSeconds =
+    typeof args.NotificationTimeoutSeconds === "number" && Number.isFinite(args.NotificationTimeoutSeconds)
+      ? Math.max(0, Math.floor(args.NotificationTimeoutSeconds))
+      : 0;
+  if (notificationSeconds > 0) {
+    const timer = setTimeout(() => {
+      if (record.status !== "RUNNING") return;
+      ctx.pushNotice({
+        ts: formatAgyUtcTimestamp(),
+        sender: record.taskId,
+        text: `Background command is still running after ${notificationSeconds}s: ${commandLine}`,
+        delivered: false,
+      });
+    }, notificationSeconds * 1_000);
+    timer.unref();
+  }
 
   const currentCleanBytes = Buffer.concat(record.cleanChunks);
   const preview = redactSecrets(buildTailLogPreview(currentCleanBytes));
@@ -467,16 +529,14 @@ export async function executeManageTask(
   holdMs: number,
 ): Promise<{ text: string; suppressNoticeTaskId?: string }> {
   const action = String(args.Action ?? "");
-  const created = formatAgyTimestamp();
 
   if (action === "list") {
     const running = [...ctx.tasksByStep.values()]
       .filter((t) => t.status === "RUNNING")
       .sort((a, b) => a.stepIndex - b.stepIndex);
-    const completed = formatAgyTimestamp();
     if (running.length === 0) {
       return {
-        text: `Created At: ${created}\nCompleted At: ${completed}\nNo background tasks are currently running.`,
+        text: "No background tasks are currently running.",
       };
     }
     const items = running.map((t) => ({
@@ -490,7 +550,6 @@ export async function executeManageTask(
     }));
     return {
       text:
-        `Created At: ${created}\nCompleted At: ${completed}\n` +
         `You have ${running.length} background task(s) currently running:\n` +
         JSON.stringify(items),
     };
@@ -508,9 +567,8 @@ export async function executeManageTask(
           `task "${resolvedId}" refers to a non-existent step index ${stepIndex} (total steps: ${totalSteps})`,
         );
       }
-      const completed = formatAgyTimestamp();
       return {
-        text: `Created At: ${created}\nCompleted At: ${completed}\nTask: ${resolvedId}\nStatus: DONE\n`,
+        text: `Task: ${resolvedId}\nStatus: DONE\n`,
       };
     }
 
@@ -526,16 +584,14 @@ export async function executeManageTask(
       const rawBody = formatCompletedCommandBody(record.exitCode, cleanOut);
       const truncatedBody = truncateAndPersistOutput(rawBody, record.stepOutputPath);
       return {
-        text: `Task id "${record.taskId}" finished with result:\n${truncatedBody}\nLog: ${record.logUri}`,
+        text: `Task id "${record.taskId}" finished with result:\nDuration: ${formatGoStyleDurationSeconds(Date.now() - Date.parse(record.startTimeIsoUtc))}\n${truncatedBody}\nLog: ${record.logUri}`,
         suppressNoticeTaskId: record.taskId,
       };
     }
 
-    const completed = formatAgyTimestamp();
     const cleanBytes = Buffer.concat(record.cleanChunks);
     const preview = redactSecrets(buildTailLogPreview(cleanBytes));
     let out =
-      `Created At: ${created}\nCompleted At: ${completed}\n` +
       `Task: ${record.taskId}\n` +
       `Status: ${record.status}\n` +
       `Log: ${record.logUri}\n`;
@@ -570,9 +626,8 @@ export async function executeManageTask(
     } catch {
       throw new AgyToolExecutionError(`cannot send_input task "${record.taskId}": stdin is closed`);
     }
-    const completed = formatAgyTimestamp();
     return {
-      text: `Created At: ${created}\nCompleted At: ${completed}\nInput sent to task "${record.taskId}".`,
+      text: `Input sent to task "${record.taskId}".`,
     };
   }
 
@@ -591,9 +646,8 @@ export async function executeManageTask(
     record.proc.killTree(record.shellPid);
     await waitOnTaskRecord(record, 1_500);
     record.status = "CANCELED";
-    const completed = formatAgyTimestamp();
     return {
-      text: `Created At: ${created}\nCompleted At: ${completed}\nTask "${record.taskId}" cancelled.`,
+      text: `Task "${record.taskId}" cancelled.`,
       suppressNoticeTaskId: record.taskId,
     };
   }

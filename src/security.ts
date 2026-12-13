@@ -1,19 +1,30 @@
 import { lstatSync, readlinkSync, realpathSync } from "node:fs";
-import { basename, dirname, isAbsolute, join, normalize, relative, resolve, sep } from "node:path";
+import { basename, dirname, isAbsolute, join, normalize, relative, resolve, sep, win32 as win32Path } from "node:path";
 import { fileURLToPath } from "node:url";
 import { AgyToolExecutionError } from "./agy-tool-schemas.js";
 import { expandHomePath } from "./path-utils.js";
+
+export interface WindowsReparseInspectResult {
+  isReparsePoint: boolean;
+  targetPath?: string | null;
+  broken?: boolean;
+}
+
+export type WindowsReparseInspector = (prefixPath: string) => WindowsReparseInspectResult | null;
 
 export interface PathGuardPolicy {
   workspace: string;
   allowedRoots?: readonly string[];
   readOnlyAllowedRoots?: readonly string[];
   deniedPaths?: readonly string[];
+  windowsReparseInspector?: WindowsReparseInspector;
 }
 
 export interface ResolveSafePathOptions {
   allowRelative?: boolean;
   readOnly?: boolean;
+  platform?: NodeJS.Platform;
+  windowsReparseInspector?: WindowsReparseInspector;
 }
 
 const ALLOWED_ENV_BASENAMES = new Set([
@@ -150,6 +161,163 @@ export function isPathDenied(canonicalTarget: string, deniedPatterns: readonly s
   return matchesDeniedPattern(canonicalTarget, deniedPatterns) !== null;
 }
 
+function stripWinExtendedPrefix(inputPath: string): string {
+  if (inputPath.startsWith("\\\\?\\UNC\\")) {
+    return `\\\\${inputPath.slice(8)}`;
+  }
+  if (inputPath.startsWith("\\\\?\\")) {
+    return inputPath.slice(4);
+  }
+  return inputPath;
+}
+
+function isWin32StylePath(inputPath: string): boolean {
+  const cleaned = stripWinExtendedPrefix(inputPath);
+  return /^[A-Za-z]:[\\/]/.test(cleaned) || cleaned.startsWith("\\\\");
+}
+
+function isPathInsideRootCrossPlatform(
+  canonicalRoot: string,
+  canonicalTarget: string,
+  platform: NodeJS.Platform,
+): boolean {
+  if (platform === "win32" && (isWin32StylePath(canonicalRoot) || isWin32StylePath(canonicalTarget))) {
+    const rootCmp = win32Path.normalize(stripWinExtendedPrefix(canonicalRoot)).toLowerCase();
+    const targetCmp = win32Path.normalize(stripWinExtendedPrefix(canonicalTarget)).toLowerCase();
+    const rel = win32Path.relative(rootCmp, targetCmp);
+    return rel === "" || (rel !== ".." && !rel.startsWith("..\\") && !win32Path.isAbsolute(rel));
+  }
+  if (platform === "win32") {
+    const rootCmp = normalize(stripWinExtendedPrefix(canonicalRoot)).toLowerCase();
+    const targetCmp = normalize(stripWinExtendedPrefix(canonicalTarget)).toLowerCase();
+    const rel = relative(rootCmp, targetCmp);
+    return rel === "" || (rel !== ".." && !rel.startsWith(`..${sep}`) && !isAbsolute(rel));
+  }
+  return isPathInsideRoot(canonicalRoot, canonicalTarget);
+}
+
+/**
+ * Lists every non-root ancestor prefix from shallowest to deepest (including targetPath).
+ */
+export function collectPathPrefixes(targetPath: string, platform: NodeJS.Platform = process.platform): string[] {
+  const cleaned = stripWinExtendedPrefix(targetPath);
+  const useWin32 = platform === "win32" && isWin32StylePath(cleaned);
+  const normalized = useWin32 ? win32Path.normalize(cleaned) : normalize(cleaned);
+  const prefixes: string[] = [];
+  let current = normalized;
+  for (let i = 0; i < 256; i++) {
+    const parent = useWin32 ? win32Path.dirname(current) : dirname(current);
+    if (parent === current) break;
+    prefixes.push(current);
+    current = parent;
+  }
+  prefixes.reverse();
+  return prefixes;
+}
+
+/**
+ * Default native Windows NTFS Junction / Mount Point / Reparse Point inspector.
+ * Uses both `lstatSync` and `realpathSync.native` comparison because `lstatSync`
+ * alone may report `isDirectory() === true && isSymbolicLink() === false` for
+ * NTFS directory junctions or volume mount points on Windows.
+ */
+export function defaultWindowsReparseInspector(prefixPath: string): WindowsReparseInspectResult | null {
+  let lst;
+  try {
+    lst = lstatSync(prefixPath);
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException).code;
+    if (code === "ENOENT" || code === "ENOTDIR") {
+      return null;
+    }
+    // Fail-closed on unexpected stat failures (e.g. ELOOP, EACCES on broken reparse point)
+    return { isReparsePoint: true, broken: true, targetPath: null };
+  }
+
+  const normalizedPrefix = win32Path.normalize(stripWinExtendedPrefix(prefixPath)).toLowerCase();
+
+  try {
+    const real = stripWinExtendedPrefix(realpathSync.native(prefixPath));
+    const normalizedReal = win32Path.normalize(real).toLowerCase();
+    if (lst.isSymbolicLink() || normalizedReal !== normalizedPrefix) {
+      return { isReparsePoint: true, targetPath: real, broken: false };
+    }
+    return { isReparsePoint: false };
+  } catch {
+    // If lstat succeeded as a symlink or directory, yet realpathSync.native failed,
+    // treat as a broken / dangling junction or reparse point (fail-closed).
+    if (lst.isSymbolicLink()) {
+      let target: string | null = null;
+      try {
+        target = readlinkSync(prefixPath);
+      } catch {
+        target = null;
+      }
+      return { isReparsePoint: true, targetPath: target, broken: true };
+    }
+    return { isReparsePoint: true, targetPath: null, broken: true };
+  }
+}
+
+/**
+ * Walks every path prefix on Windows (`win32`) and fails closed if any prefix is an
+ * NTFS junction / mount point / reparse point that is broken or resolves outside `canonicalRoots`.
+ */
+export function assertNoWindowsReparseEscape(
+  targetPath: string,
+  canonicalRoots: readonly string[],
+  options: {
+    platform?: NodeJS.Platform;
+    inspector?: WindowsReparseInspector;
+    rawPath?: string;
+    deniedPaths?: readonly string[];
+  } = {},
+): void {
+  const effectivePlatform = options.platform ?? process.platform;
+  if (effectivePlatform !== "win32") return;
+
+  const inspector = options.inspector ?? defaultWindowsReparseInspector;
+  const displayPath = options.rawPath ?? targetPath;
+  const prefixes = collectPathPrefixes(targetPath, effectivePlatform);
+
+  for (const prefix of prefixes) {
+    let inspected: WindowsReparseInspectResult | null;
+    try {
+      inspected = inspector(prefix);
+    } catch {
+      throw new AgyToolExecutionError(
+        `security: access denied for path "${displayPath}" (failed to inspect Windows reparse point at "${prefix}")`,
+      );
+    }
+    if (!inspected || !inspected.isReparsePoint) continue;
+
+    if (inspected.broken || !inspected.targetPath || !inspected.targetPath.trim()) {
+      throw new AgyToolExecutionError(
+        `security: access denied for path "${displayPath}" (broken Windows NTFS junction or reparse point at "${prefix}")`,
+      );
+    }
+
+    const resolvedTarget = stripWinExtendedPrefix(inspected.targetPath);
+    const insideAllowed = canonicalRoots.some((root) =>
+      isPathInsideRootCrossPlatform(root, resolvedTarget, effectivePlatform),
+    );
+    if (!insideAllowed) {
+      throw new AgyToolExecutionError(
+        `security: path "${displayPath}" traverses Windows NTFS junction/reparse point "${prefix}" outside allowedRoots`,
+      );
+    }
+
+    if (options.deniedPaths && options.deniedPaths.length > 0) {
+      const deniedMatch = matchesDeniedPattern(resolvedTarget, options.deniedPaths);
+      if (deniedMatch !== null) {
+        throw new AgyToolExecutionError(
+          `security: access denied for path "${displayPath}" (Windows reparse target matched denied rule "${deniedMatch}")`,
+        );
+      }
+    }
+  }
+}
+
 /**
  * Resolves a tool path and enforces Path Guard (`allowedRoots` and `deniedPaths`).
  */
@@ -158,6 +326,7 @@ export function resolveSafePath(
   policy: PathGuardPolicy,
   options: ResolveSafePathOptions = {},
 ): string {
+  const effectivePlatform = options.platform ?? process.platform;
   const parsed = parseInputPath(rawPath, policy.workspace, Boolean(options.allowRelative));
   const canonicalTarget = resolveCanonicalPath(parsed);
 
@@ -176,12 +345,21 @@ export function resolveSafePath(
     : baseRoots;
   const canonicalRoots = rawRoots.map((r) => realpathBestEffort(expandHomePath(r)));
 
-  const allowed = canonicalRoots.some((root) => isPathInsideRoot(root, canonicalTarget));
+  const allowed = canonicalRoots.some((root) =>
+    isPathInsideRootCrossPlatform(root, canonicalTarget, effectivePlatform),
+  );
   if (!allowed) {
     throw new AgyToolExecutionError(
       `security: path "${rawPath}" resolves outside allowedRoots`,
     );
   }
+
+  assertNoWindowsReparseEscape(parsed, canonicalRoots, {
+    platform: effectivePlatform,
+    inspector: options.windowsReparseInspector ?? policy.windowsReparseInspector,
+    rawPath,
+    deniedPaths: policy.deniedPaths,
+  });
 
   return canonicalTarget;
 }

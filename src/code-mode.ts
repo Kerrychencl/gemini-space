@@ -4,6 +4,7 @@ import { dirname } from "node:path";
 import { fileURLToPath } from "node:url";
 import { Worker } from "node:worker_threads";
 import type { AgyBridge, BridgeToolCallResult, ExposedMcpTool } from "./agy-bridge.js";
+import type { McpHubManager } from "./mcp-hub.js";
 import { executeCodeModeGlob, executeCodeModeGrep, executeCodeModeTree } from "./code-mode-search.js";
 import { cleanGeminiToolSchema } from "./schema-clean.js";
 import { redactSecrets, resolveSafePath } from "./security.js";
@@ -40,6 +41,7 @@ export interface CodeModeOptions {
   allowFetch?: boolean;
   memoryLimitMb?: number;
   timeoutMs?: number;
+  mcpHub?: McpHubManager;
 }
 
 interface RollbackSnapshot {
@@ -69,15 +71,21 @@ export const CODE_MODE_TOOL_NAMES = [
   "cancel_execution",
 ] as const;
 
+const cachedCodeModeToolDefs = new Map<string, ExposedMcpTool[]>();
+
 export function codeModeToolDefinitions(holdMs: number, options?: CodeModeOptions): ExposedMcpTool[] {
+  const cacheKey = `${holdMs}:${Boolean(options?.allowFetch)}`;
+  const cached = cachedCodeModeToolDefs.get(cacheKey);
+  if (cached) return cached;
+
   const holdSec = Math.round(holdMs / 1000);
   const fetchNote = options?.allowFetch ? ", `fetch`" : "";
-  return [
+  const defs: ExposedMcpTool[] = [
     {
       name: "execute",
       description: [
-        "Execute an async JavaScript snippet in an isolated worker thread to batch multiple agy tool calls in one round trip.",
-        `Available globals: \`tools.read_file(args)\`, \`tools.write_file(args)\`, \`tools.edit_file(args)\`, \`tools.multi_edit(args)\`, \`tools.explore_workspace(args)\`, \`tools.run_diagnostics(args)\`, \`tools.run_command(args)\`, \`tools.manage_task(args)\`, \`tools.glob(args)\`, \`tools.grep(args)\`, \`tools.tree(args)\`, \`console.log(...)\`, \`sleep(ms)\`${fetchNote}, \`Buffer\`, \`URL\`.`,
+        "Execute an async JavaScript snippet in an isolated worker thread to batch multiple agy and fast-tool calls in one round trip.",
+        `Available globals: \`tools.read_file(args)\`, \`tools.write_file(args)\`, \`tools.edit_file(args)\`, \`tools.multi_edit(args)\`, \`tools.explore_workspace(args)\`, \`tools.run_diagnostics(args)\`, \`tools.run_command(args)\`, \`tools.manage_task(args)\`, \`tools.batch_search(args)\`, \`tools.apply_edits(args)\`, \`tools.read_slices(args)\`, \`tools.quick_outline(args)\`, \`tools.run_checks(args)\`, \`tools.glob(args)\`, \`tools.grep(args)\`, \`tools.tree(args)\`, \`console.log(...)\`, \`sleep(ms)\`${fetchNote}, \`Buffer\`, \`URL\`.`,
         `Use \`return <value>\` to return JSON-serializable data. Holds up to ${holdSec}s; if still running, returns \`execution_id\` for \`poll_execution\`.`,
       ].join(" "),
       inputSchema: cleanGeminiToolSchema({
@@ -89,7 +97,7 @@ export function codeModeToolDefinitions(holdMs: number, options?: CodeModeOption
           },
           dryRun: {
             type: "boolean",
-            description: "Optional. When true, automatically rolls back any write_file/edit_file changes made during the script after completion (does not roll back run_command side effects).",
+            description: "Optional. When true, automatically rolls back any write_file/edit_file/multi_edit changes and enforces dryRun on apply_edits during the script (does not roll back run_command side effects).",
           },
           yield_time_ms: {
             type: "integer",
@@ -136,6 +144,8 @@ export function codeModeToolDefinitions(holdMs: number, options?: CodeModeOption
       }),
     },
   ];
+  cachedCodeModeToolDefs.set(cacheKey, defs);
+  return defs;
 }
 
 function resolveWorkerEntry(): { url: URL; isTs: boolean } {
@@ -153,6 +163,7 @@ export class CodeModeManager {
   private readonly allowFetch: boolean;
   private readonly memoryLimitMb: number;
   private readonly timeoutMs: number;
+  private readonly mcpHub?: McpHubManager;
 
   constructor(
     private readonly bridge: AgyBridge,
@@ -162,6 +173,7 @@ export class CodeModeManager {
     this.allowFetch = Boolean(options.allowFetch);
     this.memoryLimitMb = options.memoryLimitMb ?? DEFAULT_MEMORY_LIMIT_MB;
     this.timeoutMs = options.timeoutMs ?? DEFAULT_SCRIPT_TIMEOUT_MS;
+    this.mcpHub = options.mcpHub;
   }
 
   isCodeModeTool(name: string): boolean {
@@ -500,10 +512,16 @@ export class CodeModeManager {
                     batchCheckpointId = null;
                   }
                 }
-                const res = await this.bridge.callTool(execution.mcpSessionId, toolName, toolArgs, {
-                  onBeforeWrite: (committedPath) => captureRollbackSnapshot(committedPath),
-                  checkpointId: batchCheckpointId,
-                });
+                const effectiveToolArgs =
+                  execution.dryRun && toolName === "apply_edits"
+                    ? { ...toolArgs, dryRun: true }
+                    : toolArgs;
+                const res = this.mcpHub?.isHubTool(toolName)
+                  ? await this.mcpHub.callTool(toolName, effectiveToolArgs)
+                  : await this.bridge.callTool(execution.mcpSessionId, toolName, effectiveToolArgs, {
+                      onBeforeWrite: (committedPath) => captureRollbackSnapshot(committedPath),
+                      checkpointId: batchCheckpointId,
+                    });
                 const durationMs = Date.now() - t0;
                 const text = redactSecrets(
                   res.content

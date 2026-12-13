@@ -105,7 +105,7 @@ function sleep(ms: number): Promise<void> {
   });
 }
 
-const toolsObj = Object.freeze({
+const baseToolsObj = Object.freeze({
   read_file: (args: Record<string, unknown> = {}) => callParentTool("read_file", args),
   write_file: (args: Record<string, unknown> = {}) => callParentTool("write_file", args),
   edit_file: (args: Record<string, unknown> = {}) => callParentTool("edit_file", args),
@@ -122,13 +122,24 @@ const toolsObj = Object.freeze({
   glob: (args: Record<string, unknown> = {}) => callParentTool("glob", args),
   grep: (args: Record<string, unknown> = {}) => callParentTool("grep", args),
   tree: (args: Record<string, unknown> = {}) => callParentTool("tree", args),
+  hub_search: (args: Record<string, unknown> = {}) => callParentTool("hub_search", args),
+  hub_call: (args: Record<string, unknown> = {}) => callParentTool("hub_call", args),
+});
+
+const toolsObj = new Proxy(baseToolsObj, {
+  get(target, prop, receiver) {
+    if (typeof prop === "string" && prop.startsWith("hub_") && !(prop in target)) {
+      return (args: Record<string, unknown> = {}) => callParentTool(prop, args);
+    }
+    return Reflect.get(target, prop, receiver);
+  },
 });
 
 async function main(): Promise<void> {
   try {
     const context: Record<string, unknown> = {
       tools: toolsObj,
-      ...toolsObj,
+      ...baseToolsObj,
       console: Object.freeze({
         log: makeLogger(""),
         info: makeLogger("info"),

@@ -14,6 +14,8 @@ export const DEFAULT_AGY_EXPOSED_TOOLS = [
   "run_diagnostics",
   "run_command",
   "manage_task",
+  "manage_plan",
+  "preview_web",
   "batch_search",
   "apply_edits",
   "read_slices",
@@ -89,7 +91,6 @@ const hitlConfigSchema = z.object({
     "\\brm\\s+-[a-zA-Z]*f[a-zA-Z]*r[a-zA-Z]*\\b",
     "\\bgit\\s+push\\s+.*(--force|-f)\\b",
     "\\bgit\\s+reset\\s+--hard\\b",
-    "\\b(mkfs|dd|format|diskpart)\\b",
     "\\bRemove-Item\\b.*-Recurse.*-Force",
   ]),
   protectedWritePaths: z.array(z.string().trim().min(1)).default([]),
@@ -115,7 +116,15 @@ const diagnosticsConfigSchema = z.object({
   profiles: z.record(z.string().trim().min(1), diagnosticProfileSchema).default({}),
 }).passthrough().prefault({});
 
+export const SECURITY_PROFILES = ["power", "standard", "readonly"] as const;
+export type SecurityProfile = (typeof SECURITY_PROFILES)[number];
+
+export const TOOL_POLICIES = ["allow", "ask", "deny"] as const;
+export type ToolPolicy = (typeof TOOL_POLICIES)[number];
+
 const securityConfigSchema = z.object({
+  profile: z.enum(SECURITY_PROFILES).default("power"),
+  toolPolicies: z.record(z.string().trim().min(1), z.enum(TOOL_POLICIES)).default({}),
   allowedRoots: z.array(z.string().trim().min(1)).default([]),
   deniedPaths: z.array(z.string().trim().min(1)).default([
     "~/.ssh",
@@ -126,6 +135,40 @@ const securityConfigSchema = z.object({
   ]),
   hitl: hitlConfigSchema,
   shellSandbox: shellSandboxConfigSchema,
+}).passthrough().prefault({});
+
+export const MCP_HUB_SERVER_ID_RE = /^[a-z0-9_-]{1,32}$/;
+
+const mcpHubServerSchema = z.object({
+  id: z.string().trim().regex(MCP_HUB_SERVER_ID_RE, "MCP Hub server id must match /^[a-z0-9_-]{1,32}$/"),
+  command: z.string().trim().min(1),
+  args: z.array(z.string()).default([]),
+  cwd: z.string().trim().min(1).optional(),
+  env: z.record(z.string(), z.string()).default({}),
+  mode: z.enum(["direct", "catalog"]).default("catalog"),
+  readOnly: z.boolean().default(false),
+  enabled: z.boolean().default(true),
+  timeoutMs: z.number().int().min(1_000).max(120_000).default(30_000),
+}).passthrough();
+
+const mcpHubConfigSchema = z.object({
+  enabled: z.boolean().default(false),
+  maxBlockBytes: z.number().int().min(1_024).max(262_144).default(49_152),
+  maxTotalBytes: z.number().int().min(2_048).max(524_288).default(65_536),
+  servers: z.array(mcpHubServerSchema).default([]),
+}).passthrough().prefault({});
+
+const browserConfigSchema = z.object({
+  enabled: z.boolean().default(true),
+  allowedLoopbackPorts: z.array(z.number().int().min(1).max(65_535)).default([]),
+  blockedHosts: z.array(z.string().trim().min(1)).default([
+    "metadata.google.internal",
+    "metadata.goog",
+  ]),
+  timeoutMs: z.number().int().min(1_000).max(120_000).default(20_000),
+  idleCloseMs: z.number().int().min(5_000).max(3_600_000).default(120_000),
+  maxTextChars: z.number().int().min(200).max(16_000).default(4_000),
+  executablePath: z.string().trim().min(1).nullable().default(null),
 }).passthrough().prefault({});
 
 const uiConfigSchema = z.object({
@@ -183,6 +226,8 @@ export const devspaceConfigSchema = z.object({
   codeMode: codeModeConfigSchema,
   security: securityConfigSchema,
   diagnostics: diagnosticsConfigSchema,
+  mcpHub: mcpHubConfigSchema,
+  browser: browserConfigSchema,
   ui: uiConfigSchema,
   activity: activityConfigSchema,
   logging: loggingConfigSchema,
