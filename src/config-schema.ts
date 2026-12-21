@@ -52,6 +52,7 @@ const multimodalConfigSchema = z.object({
 const workspaceProfileSchema = z.object({
   path: z.string().trim().min(1),
   allowedRoots: z.array(z.string().trim().min(1)).default([]),
+  allowedWriteGlobs: z.array(z.string().trim().min(1)).default([]),
 }).passthrough();
 
 const agyConfigSchema = z.object({
@@ -126,6 +127,7 @@ const securityConfigSchema = z.object({
   profile: z.enum(SECURITY_PROFILES).default("power"),
   toolPolicies: z.record(z.string().trim().min(1), z.enum(TOOL_POLICIES)).default({}),
   allowedRoots: z.array(z.string().trim().min(1)).default([]),
+  allowedWriteGlobs: z.array(z.string().trim().min(1)).default([]),
   deniedPaths: z.array(z.string().trim().min(1)).default([
     "~/.ssh",
     "~/.aws",

@@ -156,6 +156,14 @@ export function migrateDatabase(sqlite: SqliteDatabase): void {
     }
     sqlite.exec("create index if not exists idx_oauth_access_tokens_family on oauth_access_tokens(family_id)");
 
+    const ckptCols = sqlite
+      .prepare("pragma table_info(checkpoints)")
+      .all() as Array<{ name: string }>;
+    if (!ckptCols.some((c) => c.name === "status")) {
+      sqlite.exec("alter table checkpoints add column status text not null default 'committed'");
+    }
+    sqlite.exec("create index if not exists checkpoints_status_idx on checkpoints(status, id desc)");
+
     const hasOAuthMigration = sqlite
       .prepare("select 1 from devspace_schema_migrations where version = 2")
       .get();

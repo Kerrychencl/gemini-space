@@ -11,6 +11,7 @@ import {
 import { runChecks, type RunChecksInput } from "./agy-fast/tools/run-checks.js";
 import { MCP_CALL_BUDGET_SEC, runWithFastExecSandbox } from "./agy-fast/utils/exec-utils.js";
 import { runWithFastFsSecurity } from "./agy-fast/utils/fs-utils.js";
+import { splitSymbolShorthandSpec } from "./agy-fast/utils/symbol-shorthand.js";
 import type { CheckpointStore } from "./checkpoint-store.js";
 import type { ShellSandboxConfig } from "./config.js";
 import type { HitlGate } from "./hitl-gate.js";
@@ -18,6 +19,12 @@ import { compactCommandOutput } from "./output-compactor.js";
 import { cleanGeminiToolSchema } from "./schema-clean.js";
 import { containsRedactedMarker, redactSecrets, resolveSafePath, type PathGuardPolicy } from "./security.js";
 import type { SnapshotStore } from "./snapshot-store.js";
+import {
+  computeWorkspaceFingerprint,
+  formatCachedVerificationBanner,
+  isCacheableReadOnlyCheckCommand,
+  sharedVerificationCache,
+} from "./verification-cache.js";
 
 export const FAST_TOOL_NAMES = [
   "batch_search",
@@ -50,7 +57,7 @@ const DEFINITIONS: RawFastDefinition[] = [
   {
     name: "batch_search",
     description:
-      "Parallel search in one call: literal text, regex, fuzzy paths, glob (*/{a,b}, no |), read-only git. path rel/abs file/dir; glob filters text/regex; fileType lang/ext (text/regex/fuzzy). multiline spans lines (dot too); count/file=lines or multiline occurrences. Defaults: outputMode=content, caseSensitive=true, contextLines=0, maxResults=40, maxChars=24000 (32768B UTF-8 max); glob sortBy=path (mtime newest).",
+      "Parallel search in one call: literal text, regex, symbol (def-first), related (imports/tests/co-change), fuzzy paths, glob (*/{a,b}, no |), read-only git. path rel/abs file/dir; glob filters text/regex; fileType lang/ext; enclosing expands match to owning function/class. Skips lockfiles, *.min.*, *.map by default. Defaults: outputMode=content, caseSensitive=true, contextLines=0 (max 20), maxResults=40, maxChars=24000 (32768B UTF-8 max).",
     inputSchema: {
       type: "object",
       properties: {
@@ -63,16 +70,17 @@ const DEFINITIONS: RawFastDefinition[] = [
           items: {
             type: "object",
             properties: {
-              type: { type: "string", enum: ["text", "regex", "glob", "fuzzy", "git"] },
+              type: { type: "string", enum: ["text", "regex", "symbol", "related", "glob", "fuzzy", "git"] },
               pattern: { type: "string" },
               path: { type: "string" },
               glob: { type: "string" },
               multiline: { type: "boolean" },
+              enclosing: { type: "boolean" },
               outputMode: { type: "string", enum: ["content", "files_with_matches", "count"] },
               fileType: { type: "string" },
               sortBy: { type: "string", enum: ["path", "mtime"] },
               caseSensitive: { type: "boolean" },
-              contextLines: { type: "integer", minimum: 0, maximum: 5 },
+              contextLines: { type: "integer", minimum: 0, maximum: 20 },
               maxResults: { type: "integer", minimum: 1, maximum: 200 },
             },
             required: ["type", "pattern"],
@@ -131,13 +139,14 @@ const DEFINITIONS: RawFastDefinition[] = [
   {
     name: "read_slices",
     description:
-      "Batch symbol outlines (TS/JS/HTML/Vue/Svelte/CSS/Py/GDScript/Go/Rust/Java/MD/JSON/YAML; max 40 files) plus small <=120-line slices. For >150 known lines, prefer parallel read_file(StartLine, EndLine). slices: 1-based inclusive [start,end]; lineRanges: 'path:start-end,s2-e2'. maxChars default 24000; 32768 UTF-8 bytes total.",
+      "Batch symbol outlines (max 40 files), direct symbol body reads ('path::sym1,Cls.m' or 'path#sym'), plus <=120-line slices. For >150 known lines, prefer parallel read_file(StartLine, EndLine). slices: 1-based inclusive [start,end]; lineRanges: 'path:start-end,s2-e2'. maxChars default 24000; 32768 UTF-8 bytes total.",
     inputSchema: {
       type: "object",
       properties: {
         cwd: CWD_PROP,
         Workspace: WORKSPACE_PROP,
         outlines: { type: "array", maxItems: 40, items: { type: "string" } },
+        symbols: { type: "array", maxItems: 30, items: { type: "string" } },
         slices: {
           type: "array",
           maxItems: 30,
@@ -162,13 +171,14 @@ const DEFINITIONS: RawFastDefinition[] = [
   {
     name: "quick_outline",
     description:
-      "Symbol/section line-range outlines for large files (TS/JS/HTML/Vue/Svelte/CSS/Py/GDScript/Go/Rust/Java/MD/JSON/YAML; max 40) before ranged read_file(StartLine, EndLine). maxChars default 24000; 32768 UTF-8 bytes total.",
+      "Symbol/section line-range outlines or signatures-only skeleton (mode='skeleton') for large files (TS/JS/HTML/Vue/Svelte/CSS/Py/GDScript/Go/Rust/C-like/SQL/YAML/JSON/MD; max 40) before ranged read_file(StartLine, EndLine). maxChars default 24000; 32768 UTF-8 bytes total.",
     inputSchema: {
       type: "object",
       properties: {
         cwd: CWD_PROP,
         Workspace: WORKSPACE_PROP,
         paths: { type: "array", minItems: 1, maxItems: 40, items: { type: "string" } },
+        mode: { type: "string", enum: ["outline", "skeleton"] },
         maxChars: { type: "integer", minimum: 1000, maximum: 32768 },
       },
       required: ["paths"],
@@ -176,7 +186,7 @@ const DEFINITIONS: RawFastDefinition[] = [
   },
   {
     name: "run_checks",
-    description: `Run >=2 independent non-interactive shell commands concurrently (typecheck, lint, tests) inside the sandbox. outputMode 'compact' (default) hides passing logs, keeps failures; 'full' keeps passing stdout. concurrency default 4. Shared ${MCP_CALL_BUDGET_SEC}s budget per call; commands that cannot start in time are marked not run. command.cwd overrides cwd; name is a label. maxChars default 24000; 32768 UTF-8 bytes total.`,
+    description: `Run >=2 independent non-interactive shell commands concurrently (typecheck, lint, tests) inside the sandbox. outputMode 'compact' (default) hides passing logs, keeps failures; 'full' keeps passing stdout. concurrency default 4; failFast aborts remaining checks on first failure. Shared ${MCP_CALL_BUDGET_SEC}s budget per call. command.cwd overrides cwd; name is a label. maxChars default 24000; 32768 UTF-8 bytes total.`,
     inputSchema: {
       type: "object",
       properties: {
@@ -200,6 +210,11 @@ const DEFINITIONS: RawFastDefinition[] = [
         concurrency: { type: "integer", minimum: 1, maximum: 8 },
         timeoutSec: { type: "integer", minimum: 1, maximum: MCP_CALL_BUDGET_SEC },
         outputMode: { type: "string", enum: ["compact", "full"] },
+        failFast: { type: "boolean" },
+        noCache: {
+          type: "boolean",
+          description: "When true, bypasses the read-only workspace fingerprint verification cache.",
+        },
         maxChars: { type: "integer", minimum: 500, maximum: 32768 },
         Compact: {
           type: "boolean",
@@ -281,13 +296,19 @@ export async function executeFastTool(
   const safeCwd = guardPath(requestedCwd, ctx.workspace, ctx.policy, isReadOnlyTool);
   args.cwd = safeCwd;
 
-  const fsSecCtx = { deniedPaths: ctx.policy?.deniedPaths };
+  const fsSecCtx = { deniedPaths: ctx.policy?.deniedPaths, workspace: safeCwd };
 
   if (name === "batch_search") {
     const queries = Array.isArray(args.queries) ? args.queries : [];
     for (const q of queries) {
-      if (q && typeof q === "object" && typeof (q as { path?: unknown }).path === "string" && (q as { path: string }).path.trim()) {
-        guardPath((q as { path: string }).path, safeCwd, ctx.policy, true);
+      if (q && typeof q === "object") {
+        const qObj = q as { type?: unknown; pattern?: unknown; path?: unknown };
+        if (typeof qObj.path === "string" && qObj.path.trim()) {
+          guardPath(qObj.path, safeCwd, ctx.policy, true);
+        }
+        if (qObj.type === "related" && typeof qObj.pattern === "string" && qObj.pattern.trim()) {
+          guardPath(qObj.pattern, safeCwd, ctx.policy, true);
+        }
       }
     }
     const res = await runWithFastExecSandbox(ctx.sandbox, () =>
@@ -320,6 +341,15 @@ export async function executeFastTool(
     for (const p of outlines) {
       if (typeof p === "string" && p.trim()) guardPath(p, safeCwd, ctx.policy, true);
     }
+    const symbols = Array.isArray(args.symbols) ? args.symbols : [];
+    for (const sym of symbols) {
+      if (typeof sym === "string" && sym.trim()) {
+        const parsed = splitSymbolShorthandSpec(sym);
+        guardPath(parsed ? parsed.filePath : sym, safeCwd, ctx.policy, true);
+      } else if (sym && typeof sym === "object" && typeof (sym as { path?: unknown }).path === "string") {
+        guardPath((sym as { path: string }).path, safeCwd, ctx.policy, true);
+      }
+    }
     const slices = Array.isArray(args.slices) ? args.slices : [];
     for (const s of slices) {
       if (s && typeof s === "object" && typeof (s as { path?: unknown }).path === "string") {
@@ -343,11 +373,36 @@ export async function executeFastTool(
 
   if (name === "run_checks") {
     const useCompact = args.Compact !== false;
+    const noCache = args.noCache === true;
     delete args.Compact;
+    delete args.noCache;
     const commands = Array.isArray(args.commands) ? args.commands : [];
+    const cacheableSpecs: Array<{ command: string; cwd: string; name: string }> = [];
+    let allCacheable = !noCache && commands.length > 0;
     for (const item of commands) {
-      if (!item || typeof item !== "object") continue;
-      const cmdObj = item as { command?: unknown; cwd?: unknown };
+      if (!item || typeof item !== "object") {
+        if (typeof item === "string" && item.trim()) {
+          if (ctx.hitl) {
+            await ctx.hitl.checkOrAwaitApproval({
+              tool: "run_command",
+              targetOrCommand: item,
+              cwd: safeCwd,
+              contentForFingerprint: item,
+              summary: `run_checks (cwd=${safeCwd}): ${item}`,
+              holdMs: ctx.holdMs,
+            });
+          }
+          if (allCacheable && isCacheableReadOnlyCheckCommand(item)) {
+            cacheableSpecs.push({ command: item.trim(), cwd: safeCwd, name: "" });
+          } else {
+            allCacheable = false;
+          }
+        } else {
+          allCacheable = false;
+        }
+        continue;
+      }
+      const cmdObj = item as { name?: unknown; command?: unknown; cwd?: unknown };
       const cmdCwd = typeof cmdObj.cwd === "string" && cmdObj.cwd.trim()
         ? guardPath(cmdObj.cwd, safeCwd, ctx.policy, true)
         : safeCwd;
@@ -361,11 +416,59 @@ export async function executeFastTool(
           holdMs: ctx.holdMs,
         });
       }
+      if (allCacheable && typeof cmdObj.command === "string" && isCacheableReadOnlyCheckCommand(cmdObj.command)) {
+        cacheableSpecs.push({
+          command: cmdObj.command.trim(),
+          cwd: cmdCwd,
+          name: typeof cmdObj.name === "string" ? cmdObj.name : "",
+        });
+      } else {
+        allCacheable = false;
+      }
     }
+
+    let checksCacheKey: string | null = null;
+    if (allCacheable && cacheableSpecs.length > 0) {
+      const fpByCwd = new Map<string, string | null>();
+      const parts: string[] = [
+        `checks`,
+        `mode=${String(args.outputMode ?? "compact")}`,
+        `compact=${String(useCompact)}`,
+        `failFast=${String(Boolean(args.failFast))}`,
+        `maxChars=${String(args.maxChars ?? 24_000)}`,
+      ];
+      let validFp = true;
+      for (const spec of cacheableSpecs) {
+        if (!fpByCwd.has(spec.cwd)) {
+          fpByCwd.set(spec.cwd, computeWorkspaceFingerprint(spec.cwd));
+        }
+        const fp = fpByCwd.get(spec.cwd);
+        if (!fp) {
+          validFp = false;
+          break;
+        }
+        parts.push(`${spec.name}\u0001${spec.cwd}\u0001${spec.command}\u0001${fp}`);
+      }
+      if (validFp) {
+        checksCacheKey = parts.join("\0");
+        const hit = sharedVerificationCache.get(checksCacheKey);
+        if (hit) {
+          const cached = hit.value as { text: string; isError?: boolean };
+          const banner = formatCachedVerificationBanner(hit.ageMs, hit.originalDurationMs, "noCache=true");
+          return {
+            content: [{ type: "text", text: `${banner}\n${cached.text}` }],
+            ...(cached.isError ? { isError: true } : {}),
+          };
+        }
+      }
+    }
+
+    const startedAt = Date.now();
     const res = await runWithFastExecSandbox(ctx.sandbox, () =>
       runWithFastFsSecurity(fsSecCtx, () => runChecks(args as unknown as RunChecksInput)),
     );
-    let finalText = redactSecrets(res.text);
+    const elapsedMs = Date.now() - startedAt;
+    let finalText = redactSecrets(res.text, "output");
     if (useCompact && finalText.length > 0) {
       const compacted = compactCommandOutput(finalText, "", {
         exitCode: res.isError ? 1 : 0,
@@ -374,6 +477,13 @@ export async function executeFastTool(
       if (compacted.compacted && compacted.savedPct > 0) {
         finalText = `[compacted: ${compacted.framework}, ${compacted.originalChars} -> ${compacted.compactedChars} chars, saved ${compacted.savedPct}%]\n${compacted.summary}`;
       }
+    }
+    if (checksCacheKey) {
+      sharedVerificationCache.set(
+        checksCacheKey,
+        { text: finalText, isError: res.isError },
+        elapsedMs,
+      );
     }
     return {
       content: [{ type: "text", text: finalText }],
@@ -456,14 +566,17 @@ export async function executeFastTool(
     ? await execApply()
     : await runWithSortedLocks(targetPaths, ctx.withFileWriteLock, async () => {
         let batchCkptId = ctx.checkpointId ?? null;
+        let ownedBatchCkptId: number | null = null;
         if (batchCkptId === null && ctx.checkpointStore && targetPaths.length > 0) {
           try {
             const meta = ctx.checkpointStore.captureCheckpoint({
               mcpSessionId: ctx.mcpSessionId,
               workspaceRoot: safeCwd,
               summary: `apply_edits (${targetPaths.length} file${targetPaths.length === 1 ? "" : "s"})`,
+              status: "pending",
             });
             batchCkptId = meta.id;
+            ownedBatchCkptId = meta.id;
           } catch {
             batchCkptId = null;
           }
@@ -477,7 +590,24 @@ export async function executeFastTool(
             checkpointId: batchCkptId,
           });
         }
-        return execApply();
+        try {
+          const applyRes = await execApply();
+          if (ownedBatchCkptId !== null && ctx.checkpointStore) {
+            const abortedCleanly =
+              Boolean(applyRes.isError) &&
+              /(?:0 files modified|rolled back)/i.test(applyRes.text);
+            ctx.checkpointStore.markCheckpointStatus(
+              ownedBatchCkptId,
+              abortedCleanly ? "aborted" : "committed",
+            );
+          }
+          return applyRes;
+        } catch (err) {
+          if (ownedBatchCkptId !== null && ctx.checkpointStore) {
+            ctx.checkpointStore.markCheckpointStatus(ownedBatchCkptId, "aborted");
+          }
+          throw err;
+        }
       });
 
   return {

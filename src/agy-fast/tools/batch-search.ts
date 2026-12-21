@@ -1,5 +1,5 @@
+import { isUtf8 } from "node:buffer";
 import { promises as fs } from "node:fs";
-import os from "node:os";
 import path from "node:path";
 import {
   formatCorruptedArrayError,
@@ -12,37 +12,58 @@ import {
 import {
   execBinaryAsync,
   isRipgrepAvailable,
+  resolveRipgrepBinary,
   withNonInteractiveGitEnv,
   type ExecResult,
 } from "../utils/exec-utils.js";
 import { rankFuzzyPaths } from "../utils/fuzzy-match.js";
 import {
   DEFAULT_IGNORE_DIRS,
+  decodeGb18030PrefixLength,
+  decodeTextBuffer,
   globToRegExp,
+  isFastPathDenied,
   isLikelyBinary,
   resolvePath,
   toPosixPath,
+  tryDecodeGb18030Buffer,
   walkFiles,
-  type WalkResult,
+  type TextFileEncoding,
+  type WalkDirEntry,
 } from "../utils/fs-utils.js";
+import { checkRegexSafety } from "../../regex-guard.js";
+import type { GitignoreRule } from "../utils/gitignore.js";
 import {
   computeWaterFillBudgets,
   DEFAULT_INLINE_MAX_BYTES,
   fitSectionsToByteBudget,
   sliceSafeChars,
 } from "../utils/output-filter.js";
-import { checkRegexSafety } from "../../regex-guard.js";
+import { formatDidYouMeanSuffix, isEnoentError } from "../utils/path-suggest.js";
 import { reserveSpill } from "../utils/spill.js";
+import {
+  getWorkspaceFileIndexGeneration,
+  storeWorkspaceFileIndex,
+} from "../utils/workspace-cache.js";
+import {
+  buildEnclosingSection,
+  buildSymbolRegexPattern,
+  buildSymbolSection,
+  runRelatedQuery,
+} from "../utils/smart-search.js";
+import { extractSymbols } from "./outliners/index.js";
 
-export type SearchQueryType = "text" | "regex" | "glob" | "fuzzy" | "git";
+export type SearchQueryType = "text" | "regex" | "glob" | "fuzzy" | "git" | "symbol" | "related";
 
 export interface SearchQuery {
   type: SearchQueryType;
   pattern: string;
   path?: string;
+  cwd?: string;
   glob?: string;
   fileType?: string;
   multiline?: boolean;
+  enclosing?: boolean;
   outputMode?: "content" | "files_with_matches" | "count";
   sortBy?: "path" | "mtime";
   caseSensitive?: boolean;
@@ -56,8 +77,8 @@ export interface BatchSearchInput {
   maxChars?: number;
 }
 
-export const MAX_CONTEXT_LINES = 10;
-const DEFAULT_BATCH_SEARCH_CALL_TIMEOUT_MS = 45_000;
+export const MAX_CONTEXT_LINES = 20;
+const DEFAULT_BATCH_SEARCH_CALL_TIMEOUT_MS = 60_000;
 const DEFAULT_WALK_TIMEOUT_MS = 12_000;
 const DEFAULT_WALK_MAX_DIRS = 20_000;
 
@@ -75,8 +96,8 @@ interface QueryBudgetContext {
   callDeadline: number;
   walkTimeoutMs: number;
   walkMaxDirs: number;
-  rgThreads?: number;
-  fuzzyWalkCache?: Map<string, Promise<WalkResult>>;
+  dirCache?: Map<string, Promise<WalkDirEntry[] | null>>;
+  ignoreCache?: Map<string, Promise<GitignoreRule[]>>;
 }
 
 function getRemainingMs(deadline: number): number {
@@ -95,11 +116,15 @@ const READONLY_GIT_SUBCOMMANDS = new Set([
   "branch",
   "rev-parse",
   "ls-files",
+  "ls-tree",
   "blame",
   "shortlog",
   "describe",
   "tag",
   "remote",
+  "grep",
+  "rev-list",
+  "cat-file",
 ]);
 
 const FORBIDDEN_GIT_GLOBAL_FLAGS = new Set([
@@ -193,6 +218,40 @@ const ALLOWED_TAG_SHORT_CHARS = new Set(["l", "i"]);
 
 const ALLOWED_REMOTE_SUBCOMMANDS = new Set(["show", "get-url"]);
 
+// Only -e and -f can legitimately take a dash-prefixed value in git grep.
+const GREP_SHORT_VALUE_CHARS = new Set(["e", "f"]);
+// Short numeric-value flags (`OPT_INTEGER`) in git grep; sticky tails must be decimal
+// (with optional k/m/g suffix) so hex literals like `-m0xf` cannot masquerade as `-f`.
+const GREP_SHORT_NUMERIC_VALUE_CHARS = new Set(["A", "B", "C", "m"]);
+const GREP_LONG_NUMERIC_VALUE_FLAGS = new Set([
+  "--context",
+  "--before-context",
+  "--after-context",
+  "--max-count",
+  "--max-depth",
+  "--threads",
+]);
+// Strict allowlist of non-value short flags (and `-NUM` context digits) in git grep.
+// Rejecting unknown short chars (e.g. `O`, `x`) also blocks separate negative-hex args
+// like `-m -0xf` or `--max-c -0xf` from ever triggering `expectValue` on trailing `e`/`f`.
+const ALLOWED_GREP_SHORT_BOOL_CHARS = new Set([
+  "v", "i", "w", "a", "I", "r", "E", "G", "F", "P",
+  "n", "h", "H", "l", "L", "z", "o", "c", "p", "W", "q",
+  "0", "1", "2", "3", "4", "5", "6", "7", "8", "9",
+]);
+const GREP_NUMERIC_VALUE_RE = /^\d+[kKmMgG]?$/;
+const GREP_SEPARATE_NUMERIC_VALUE_RE = /^[+-]?\d+[kKmMgG]?$/;
+
+// Strict exact allowlist for git cat-file (no prefix abbreviations, preventing --t -> --textconv).
+const ALLOWED_CAT_FILE_SHORT_FLAGS = new Set(["-t", "-s", "-p", "-e"]);
+const ALLOWED_CAT_FILE_LONG_FLAGS = new Set([
+  "--allow-unknown-type",
+  "--use-mailmap",
+  "--no-use-mailmap",
+  "--mailmap",
+  "--no-mailmap",
+]);
+
 export function tokenizeArgs(input: string): string[] {
   const tokens: string[] = [];
   let current = "";
@@ -268,13 +327,18 @@ export function validateReadonlyGitArgs(pattern: string): string[] {
       );
     }
     const flagName = arg.includes("=") ? arg.slice(0, arg.indexOf("=")) : arg;
+    // `git grep` uses `-c` as `--count` (never config override, which git only parses before the subcommand),
+    // so exempt `-c` and combined short flags like `-cn`/`-ci`/`-cl` here and let the grep validator inspect them.
+    const isGrepCountShortFlag =
+      subcmd === "grep" && arg.startsWith("-c") && !arg.includes("=");
     if (
-      FORBIDDEN_GIT_GLOBAL_FLAGS.has(flagName) ||
-      arg.startsWith("--output=") ||
-      flagName === "--ext" ||
-      flagName.startsWith("--ext-") ||
-      flagName.startsWith("--textc") ||
-      (arg.startsWith("-c") && arg.length > 2)
+      !isGrepCountShortFlag &&
+      (FORBIDDEN_GIT_GLOBAL_FLAGS.has(flagName) ||
+        arg.startsWith("--output=") ||
+        flagName === "--ext" ||
+        flagName.startsWith("--ext-") ||
+        flagName.startsWith("--textc") ||
+        (arg.startsWith("-c") && arg.length > 2))
     ) {
       throw new Error(`Flag '${arg}' is not allowed in read-only git query`);
     }
@@ -480,6 +544,87 @@ export function validateReadonlyGitArgs(pattern: string): string[] {
         );
       }
     }
+  } else if (subcmd === "grep") {
+    let expectValue = false;
+    let expectNumericValue = false;
+    for (const arg of rest) {
+      if (expectValue) {
+        expectValue = false;
+        continue;
+      }
+      if (expectNumericValue) {
+        expectNumericValue = false;
+        if (!GREP_SEPARATE_NUMERIC_VALUE_RE.test(arg)) {
+          throw new Error(`Flag '${arg}' is not allowed in read-only git grep query`);
+        }
+        continue;
+      }
+      if (arg === "--") {
+        break;
+      }
+      if (arg.startsWith("--")) {
+        const eqIdx = arg.indexOf("=");
+        const flagName = eqIdx !== -1 ? arg.slice(0, eqIdx) : arg;
+        if (flagName.startsWith("--op") || flagName.startsWith("--no-ind")) {
+          throw new Error(`Flag '${arg}' is not allowed in read-only git grep query`);
+        }
+        if (eqIdx === -1 && GREP_LONG_NUMERIC_VALUE_FLAGS.has(flagName)) {
+          expectNumericValue = true;
+        }
+      } else if (arg.startsWith("-") && arg.length > 1) {
+        const chars = arg.slice(1);
+        for (let i = 0; i < chars.length; i++) {
+          const ch = chars[i]!;
+          if (GREP_SHORT_NUMERIC_VALUE_CHARS.has(ch)) {
+            const tail = chars.slice(i + 1);
+            if (tail.length > 0) {
+              if (!GREP_NUMERIC_VALUE_RE.test(tail)) {
+                throw new Error(`Flag '${arg}' is not allowed in read-only git grep query`);
+              }
+            } else {
+              expectNumericValue = true;
+            }
+            break;
+          }
+          if (GREP_SHORT_VALUE_CHARS.has(ch)) {
+            if (i === chars.length - 1) {
+              expectValue = true;
+            }
+            break;
+          }
+          if (!ALLOWED_GREP_SHORT_BOOL_CHARS.has(ch)) {
+            throw new Error(`Flag '${arg}' is not allowed in read-only git grep query`);
+          }
+        }
+      }
+    }
+  } else if (subcmd === "rev-list") {
+    for (const arg of rest) {
+      if (arg === "--") {
+        break;
+      }
+      if (arg.startsWith("--")) {
+        const eqIdx = arg.indexOf("=");
+        const flagName = eqIdx !== -1 ? arg.slice(0, eqIdx) : arg;
+        if (flagName.startsWith("--std")) {
+          throw new Error(`Flag '${arg}' is not allowed in read-only git rev-list query`);
+        }
+      }
+    }
+  } else if (subcmd === "cat-file") {
+    for (const arg of rest) {
+      if (arg === "--") {
+        break;
+      }
+      if (arg.startsWith("-")) {
+        if (
+          !ALLOWED_CAT_FILE_SHORT_FLAGS.has(arg) &&
+          !ALLOWED_CAT_FILE_LONG_FLAGS.has(arg)
+        ) {
+          throw new Error(`Flag '${arg}' is not allowed in read-only git cat-file query`);
+        }
+      }
+    }
   }
 
   return ["--no-pager", subcmd, ...rest];
@@ -524,8 +669,8 @@ const FILE_TYPE_GLOBS: Record<string, string[]> = {
   shell: ["*.sh", "*.bash", "*.zsh"],
 };
 
-function resolveFileTypeGlobs(fileType?: string): string[] | null {
-  if (fileType === undefined) return null;
+function resolveFileTypeGlobs(fileType?: string | null): string[] | null {
+  if (fileType === undefined || fileType === null) return null;
   if (typeof fileType !== "string") throw new Error("fileType must be a string");
   const key = fileType.trim().toLowerCase().replace(/^\./, "");
   if (!key) return null;
@@ -558,6 +703,415 @@ interface FileMatches {
   file: string;
   lines: SearchLine[];
   count?: number;
+  encoding?: TextFileEncoding;
+}
+
+function formatMatchedFileHeader(
+  fm: Pick<FileMatches, "file" | "encoding">,
+): string {
+  return fm.encoding === "gb18030"
+    ? `${fm.file} [encoding: gb18030 (read-only)]`
+    : fm.file;
+}
+
+const ALWAYS_SAFE_RG_IDENTITY_ESCAPE_CHARS = new Set([
+  "/",
+  "!",
+  '"',
+  "'",
+  ";",
+  ",",
+  "@",
+  "%",
+  "=",
+  "`",
+  "_",
+]);
+
+const OUTSIDE_CLASS_SAFE_RG_IDENTITY_ESCAPE_CHARS = new Set([
+  ":",
+  "~",
+  "&",
+]);
+
+const ALL_SAFE_RG_IDENTITY_ESCAPE_CHARS = new Set([
+  ...ALWAYS_SAFE_RG_IDENTITY_ESCAPE_CHARS,
+  ...OUTSIDE_CLASS_SAFE_RG_IDENTITY_ESCAPE_CHARS,
+  "#",
+]);
+
+// Standard Rust `regex` letter escapes (other ASCII letters are unrecognized in rg 13 & 14+).
+const VALID_RG_LETTER_ESCAPES = new Set([
+  "a",
+  "b",
+  "d",
+  "f",
+  "n",
+  "r",
+  "s",
+  "t",
+  "v",
+  "w",
+  "z",
+  "A",
+  "B",
+  "D",
+  "P",
+  "S",
+  "U",
+  "W",
+  "p",
+  "u",
+  "x",
+]);
+
+// Meta characters and word-boundary escapes (`\<`, `\>`) that carry regex semantics in Rust `regex`.
+const RG_META_ESCAPE_CHARS = new Set([
+  "\\",
+  ".",
+  "+",
+  "*",
+  "?",
+  "(",
+  ")",
+  "|",
+  "[",
+  "]",
+  "{",
+  "}",
+  "^",
+  "$",
+  "-",
+  "<",
+  ">",
+]);
+
+const RG_INLINE_FLAG_RE = /\(\?([imsUuRx]*)(?:-([imsUuRx]*))?([):])/y;
+
+interface RgEscapeAnalysis {
+  sanitized: string;
+  hasPreservedSafeIdentityEscape: boolean;
+  hasUnknownEscape: boolean;
+}
+
+/**
+ * Context-aware sanitizer for unnecessary ASCII punctuation identity escapes (`\/`, `\:`, `\#`, etc.)
+ * that older ripgrep (< 14.0) rejects with `error: unrecognized escape sequence`.
+ *
+ * Preserves semantic escapes:
+ * - `\#` whenever extended `(?x)` mode is active (tracks `(?x)`, `(?-x)`, `(?x:...)`, and `(...)` scoping)
+ * - `\:`, `\~`, `\&`, `\#` inside `[...]` character classes (including nested classes & leading `]` / `^]`)
+ * - Unknown letter/backref escapes such as `\q` (never stripped and flagged as unknown)
+ */
+function analyzeRgIdentityEscapes(pattern: string): RgEscapeAnalysis {
+  if (!pattern.includes("\\")) {
+    return {
+      sanitized: pattern,
+      hasPreservedSafeIdentityEscape: false,
+      hasUnknownEscape: false,
+    };
+  }
+  let out = "";
+  let xMode = false;
+  const xModeStack: boolean[] = [];
+  const classStack: Array<{ allowLeadingClose: boolean; allowNegation: boolean }> = [];
+  let hasPreservedSafeIdentityEscape = false;
+  let hasUnknownEscape = false;
+
+  for (let i = 0; i < pattern.length; i++) {
+    const ch = pattern[i]!;
+
+    // In Rust regex `(?x)` mode, `#` starts a comment up to `\n` both outside and inside `[...]`.
+    if (xMode && ch === "#") {
+      const nl = pattern.indexOf("\n", i);
+      if (nl === -1) {
+        out += pattern.slice(i);
+        break;
+      }
+      out += pattern.slice(i, nl + 1);
+      i = nl;
+      continue;
+    }
+
+    if (ch === "\\" && i + 1 < pattern.length) {
+      const next = pattern[i + 1]!;
+      const inClass = classStack.length > 0;
+      if (inClass) {
+        const top = classStack[classStack.length - 1]!;
+        top.allowLeadingClose = false;
+        top.allowNegation = false;
+      }
+
+      const canStrip =
+        ALWAYS_SAFE_RG_IDENTITY_ESCAPE_CHARS.has(next) ||
+        (!inClass &&
+          OUTSIDE_CLASS_SAFE_RG_IDENTITY_ESCAPE_CHARS.has(next) &&
+          !(next === ":" && out.endsWith("(?"))) ||
+        (!inClass && !xMode && next === "#");
+
+      if (canStrip) {
+        out += next;
+        i += 1;
+        continue;
+      }
+
+      if (ALL_SAFE_RG_IDENTITY_ESCAPE_CHARS.has(next)) {
+        hasPreservedSafeIdentityEscape = true;
+      } else if (
+        !RG_META_ESCAPE_CHARS.has(next) &&
+        !VALID_RG_LETTER_ESCAPES.has(next) &&
+        !(xMode && /\s/.test(next))
+      ) {
+        hasUnknownEscape = true;
+      }
+
+      out += ch + next;
+      i += 1;
+      continue;
+    }
+
+    if (classStack.length > 0) {
+      const top = classStack[classStack.length - 1]!;
+      if (xMode && /\s/.test(ch)) {
+        out += ch;
+        continue;
+      }
+      if (ch === "^" && top.allowNegation) {
+        top.allowNegation = false;
+        out += ch;
+        continue;
+      }
+      if (ch === "]" && top.allowLeadingClose) {
+        top.allowLeadingClose = false;
+        top.allowNegation = false;
+        out += ch;
+        continue;
+      }
+      if (ch === "[") {
+        top.allowLeadingClose = false;
+        top.allowNegation = false;
+        classStack.push({ allowLeadingClose: true, allowNegation: true });
+        out += ch;
+        continue;
+      }
+      if (ch === "]") {
+        classStack.pop();
+        out += ch;
+        continue;
+      }
+      top.allowLeadingClose = false;
+      top.allowNegation = false;
+      out += ch;
+      continue;
+    }
+
+    if (ch === "[") {
+      classStack.push({ allowLeadingClose: true, allowNegation: true });
+      out += ch;
+      continue;
+    }
+
+    if (ch === "(") {
+      RG_INLINE_FLAG_RE.lastIndex = i;
+      const flagMatch = RG_INLINE_FLAG_RE.exec(pattern);
+      if (flagMatch) {
+        const onFlags = flagMatch[1] ?? "";
+        const offFlags = flagMatch[2] ?? "";
+        const closer = flagMatch[3]!;
+        if (closer === ":") {
+          xModeStack.push(xMode);
+          if (onFlags.includes("x")) xMode = true;
+          if (offFlags.includes("x")) xMode = false;
+          out += flagMatch[0];
+          i += flagMatch[0].length - 1;
+          continue;
+        }
+        if (onFlags.length > 0 || offFlags.length > 0) {
+          if (onFlags.includes("x")) xMode = true;
+          if (offFlags.includes("x")) xMode = false;
+          out += flagMatch[0];
+          i += flagMatch[0].length - 1;
+          continue;
+        }
+      }
+      xModeStack.push(xMode);
+      out += ch;
+      continue;
+    }
+
+    if (ch === ")") {
+      if (xModeStack.length > 0) {
+        xMode = xModeStack.pop()!;
+      }
+      out += ch;
+      continue;
+    }
+
+    out += ch;
+  }
+
+  return {
+    sanitized: out,
+    hasPreservedSafeIdentityEscape,
+    hasUnknownEscape,
+  };
+}
+
+export function sanitizeRgIdentityEscapes(pattern: string): string {
+  return analyzeRgIdentityEscapes(pattern).sanitized;
+}
+
+export function patternTargetsHiddenPath(raw?: string): boolean {
+  if (!raw) return false;
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.startsWith("!")) return false;
+  const norm = trimmed.replace(/\\/g, "/");
+  return /(?:^|[/{,(\s])\.(?!\.?(?:\/|$|,|\}|\)|\s))/.test(norm);
+}
+
+function shouldIncludeHidden(
+  searchRoot: string,
+  baseCwd: string,
+  ...patterns: Array<string | undefined>
+): boolean {
+  const relSearchRoot = toPosixPath(path.relative(baseCwd, searchRoot));
+  if (patternTargetsHiddenPath(relSearchRoot)) return true;
+  return patterns.some((p) => patternTargetsHiddenPath(p));
+}
+
+export const DEFAULT_LOCKFILE_EXCLUDES = [
+  "package-lock.json",
+  "pnpm-lock.yaml",
+  "yarn.lock",
+  "bun.lock",
+  "bun.lockb",
+  "Cargo.lock",
+  "uv.lock",
+  "poetry.lock",
+  "composer.lock",
+  "Gemfile.lock",
+  "Podfile.lock",
+] as const;
+
+const DEFAULT_LOCKFILE_LOWER_SET = new Set<string>(
+  DEFAULT_LOCKFILE_EXCLUDES.map((name) => name.toLowerCase()),
+);
+
+export const DEFAULT_MINIFIED_EXCLUDES = [
+  "*.min.js",
+  "*.min.css",
+  "*.min.mjs",
+  "*.min.cjs",
+] as const;
+
+const DEFAULT_MINIFIED_LOWER_SUFFIXES = [
+  ".min.js",
+  ".min.css",
+  ".min.mjs",
+  ".min.cjs",
+] as const;
+
+export const DEFAULT_SOURCEMAP_EXCLUDES = ["*.map"] as const;
+
+function globTargetsLockfiles(glob: string): boolean {
+  return /(?:^|[^a-z0-9])lock(?:file|b|\b(?![/\\]))/i.test(glob);
+}
+
+function globTargetsMinified(glob: string): boolean {
+  return /\.min(?:\.|[*?[{}]|,|$)|\.\{(?:[^}]*,)?min(?:\.|[*?[{]|(?=[,}]))/i.test(glob);
+}
+
+function globTargetsSourcemaps(glob: string): boolean {
+  return /\.map(?:[^a-z0-9]|$)|\.\{(?:[^}]*,)?map(?:[*?[{]|(?=[,}]))/i.test(glob);
+}
+
+interface NoiseExcludeFlags {
+  excludeLockfiles: boolean;
+  excludeMinified: boolean;
+  excludeSourcemaps: boolean;
+}
+
+function resolveNoiseExcludeFlags(
+  positiveGlob: string | null,
+  typeGlobs: string[] | null,
+): NoiseExcludeFlags {
+  const targeted = (predicate: (g: string) => boolean): boolean =>
+    Boolean(
+      (positiveGlob && predicate(positiveGlob)) ||
+        (typeGlobs && typeGlobs.some(predicate)),
+    );
+  return {
+    excludeLockfiles: !targeted(globTargetsLockfiles),
+    excludeMinified: !targeted(globTargetsMinified),
+    excludeSourcemaps: !targeted(globTargetsSourcemaps),
+  };
+}
+
+function isNoiseExcludedBasename(
+  basename: string,
+  flags: NoiseExcludeFlags,
+): boolean {
+  if (!flags.excludeLockfiles && !flags.excludeMinified && !flags.excludeSourcemaps) {
+    return false;
+  }
+  const lower = basename.toLowerCase();
+  if (flags.excludeLockfiles && DEFAULT_LOCKFILE_LOWER_SET.has(lower)) {
+    return true;
+  }
+  if (
+    flags.excludeMinified &&
+    DEFAULT_MINIFIED_LOWER_SUFFIXES.some((suffix) => lower.endsWith(suffix))
+  ) {
+    return true;
+  }
+  if (flags.excludeSourcemaps && lower.endsWith(".map")) {
+    return true;
+  }
+  return false;
+}
+
+export type RgExit2Classification =
+  | { kind: "empty" }
+  | { kind: "recoverable"; hasPermissionDenied: boolean; hasNotFound: boolean }
+  | { kind: "fatal" };
+
+const RG_FATAL_STDERR_RE =
+  /(?:regex parse error|error parsing glob|flag .+ requires|^rg:\s*(?:unrecognized|invalid\b|not a valid))/i;
+const RG_ENOENT_STDERR_RE =
+  /(?:\bos error (?:2|3)\b|\b(?:ENOENT|ERROR_PATH_NOT_FOUND)\b|no such file or directory|cannot find the (?:file|path))/i;
+const RG_PERMISSION_STDERR_RE =
+  /(?:\bos error (?:1|5|13)\b|\b(?:EACCES|EPERM|ERROR_ACCESS_DENIED)\b|permission denied|access is denied)/i;
+const PERMISSION_DENIED_WARNING =
+  "\n[warning: skipped unreadable file(s)/dir(s) due to permission denied]";
+
+/**
+ * Classifies ripgrep exit code 2 stderr output into empty (`--no-messages`),
+ * recoverable file-level errors (ENOENT/EACCES/EPERM across locales and OS
+ * error codes), or fatal errors (bad regex/glob/flags or unexpected errors).
+ */
+export function classifyRgExit2Stderr(stderrText: string): RgExit2Classification {
+  const lines = String(stderrText || "")
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter(Boolean);
+  if (lines.length === 0) {
+    return { kind: "empty" };
+  }
+  let hasPermissionDenied = false;
+  let hasNotFound = false;
+  for (const line of lines) {
+    if (RG_FATAL_STDERR_RE.test(line)) {
+      return { kind: "fatal" };
+    }
+    const isPerm = RG_PERMISSION_STDERR_RE.test(line);
+    const isNotFound = RG_ENOENT_STDERR_RE.test(line);
+    if (!isPerm && !isNotFound) {
+      return { kind: "fatal" };
+    }
+    if (isPerm) hasPermissionDenied = true;
+    if (isNotFound) hasNotFound = true;
+  }
+  return { kind: "recoverable", hasPermissionDenied, hasNotFound };
 }
 
 async function runTextOrRegexWithRg(
@@ -565,7 +1119,8 @@ async function runTextOrRegexWithRg(
   searchRoot: string,
   baseCwd: string,
   budget: QueryBudgetContext,
-): Promise<{ files: FileMatches[]; totalMatches: number; truncated: boolean; budgetExceeded?: boolean }> {
+  patternOverride?: string,
+): Promise<{ files: FileMatches[]; totalMatches: number; truncated: boolean; budgetExceeded?: boolean; permissionDenied?: boolean }> {
   const maxResults = clampInt(query.maxResults, 1, 200, 40);
   const contextLines = clampInt(query.contextLines, 0, MAX_CONTEXT_LINES, 0);
   const summary = query.outputMode === "count" || query.outputMode === "files_with_matches";
@@ -604,8 +1159,8 @@ async function runTextOrRegexWithRg(
   const perFileCap = isFileTarget ? maxResults : Math.min(maxResults, 50);
 
   const args = ["--no-config", "--no-messages", "--max-filesize", "2M", "--crlf"];
-  if (budget.rgThreads && budget.rgThreads > 0) {
-    args.push("-j", String(budget.rgThreads));
+  if (shouldIncludeHidden(searchRoot, baseCwd, query.glob)) {
+    args.push("--hidden");
   }
   if (query.multiline) args.push("--multiline", "--multiline-dotall");
   if (typeGlobs) {
@@ -645,17 +1200,7 @@ async function runTextOrRegexWithRg(
     : toPosixPath(searchRoot).split("/").filter(Boolean);
   const positiveGlob =
     query.glob && !query.glob.startsWith("!") ? query.glob : null;
-  for (const dir of [
-    "node_modules",
-    ".git",
-    "dist",
-    "build",
-    "target",
-    "coverage",
-    "__pycache__",
-    ".venv",
-    ".next",
-  ]) {
+  for (const dir of DEFAULT_IGNORE_DIRS) {
     if (
       !rootSegments.includes(dir) &&
       !(positiveGlob && globTargetsDir(positiveGlob, dir))
@@ -663,10 +1208,29 @@ async function runTextOrRegexWithRg(
       args.push(`--glob=!**/${dir}/**`);
     }
   }
-  // Never search .env secret files via ripgrep
-  args.push("--glob=!.env", "--glob=!**/.env", "--glob=!.env.*", "--glob=!**/.env.*");
+  if (!isFileTarget) {
+    const noiseFlags = resolveNoiseExcludeFlags(positiveGlob, typeGlobs);
+    if (noiseFlags.excludeLockfiles) {
+      for (const lockfile of DEFAULT_LOCKFILE_EXCLUDES) {
+        args.push(`--iglob=!${lockfile}`);
+      }
+    }
+    if (noiseFlags.excludeMinified) {
+      for (const minGlob of DEFAULT_MINIFIED_EXCLUDES) {
+        args.push(`--iglob=!${minGlob}`);
+      }
+    }
+    if (noiseFlags.excludeSourcemaps) {
+      for (const mapGlob of DEFAULT_SOURCEMAP_EXCLUDES) {
+        args.push(`--iglob=!${mapGlob}`);
+      }
+    }
+  }
 
+  const rgBin = resolveRipgrepBinary() ?? "rg";
   let rgTimedOut = false;
+  let rgPermissionDenied = false;
+  const rgPattern = patternOverride ?? query.pattern;
   const runRg = async (
     runArgs: string[],
     opts?: { allowPartialError?: boolean },
@@ -684,7 +1248,7 @@ async function runTextOrRegexWithRg(
         truncated: false,
       };
     }
-    const res = await execBinaryAsync("rg", runArgs, {
+    const res = await execBinaryAsync(rgBin, runArgs, {
       cwd: baseCwd,
       timeoutMs: Math.max(250, Math.min(15_000, remainingMs)),
       maxOutputBytes: 2 * 1024 * 1024,
@@ -695,11 +1259,19 @@ async function runTextOrRegexWithRg(
     if (res.error) {
       throw new Error(`rg spawn error: ${res.error}`);
     }
-    // rg exit code 0 = matches found, 1 = no matches, 2 = error (e.g. bad regex or ENOENT).
-    // In Pass 2 over explicit files from Pass 1, the regex is already validated; exit code 2
-    // with empty stderr (--no-messages) means a listed file vanished mid-search while stdout
-    // still carries valid JSON matches for the remaining files.
-    if (res.exitCode === 2 && !(opts?.allowPartialError && !res.stderr.trim())) {
+    // rg exit code 0 = matches found, 1 = no matches, 2 = error (e.g. bad regex, ENOENT, EACCES).
+    // When scanning directories or explicit file lists, recoverable file-level errors
+    // (empty stderr under --no-messages, or localized/OS-coded ENOENT/EACCES/EPERM) must
+    // preserve valid partial stdout results instead of aborting the entire query.
+    if (res.exitCode === 2) {
+      const cls = classifyRgExit2Stderr(res.stderr);
+      if (opts?.allowPartialError && cls.kind === "empty") {
+        return res;
+      }
+      if (opts?.allowPartialError && cls.kind === "recoverable") {
+        if (cls.hasPermissionDenied) rgPermissionDenied = true;
+        return res;
+      }
       throw new Error(res.stderr.trim() || `rg failed for pattern: ${query.pattern}`);
     }
     return res;
@@ -708,15 +1280,18 @@ async function runTextOrRegexWithRg(
     res.truncated || res.timedOut || res.exitCode === null;
 
   if (summary) {
-    const res = await runRg([
-      ...args,
-      ...(query.outputMode === "count"
-        ? [query.multiline ? "--count-matches" : "--count", "--with-filename", "--null"]
-        : ["--files-with-matches", "--null"]),
-      "--",
-      query.pattern,
-      rgSearchTarget,
-    ]);
+    const res = await runRg(
+      [
+        ...args,
+        ...(query.outputMode === "count"
+          ? [query.multiline ? "--count-matches" : "--count", "--with-filename", "--null"]
+          : ["--files-with-matches", "--null"]),
+        "--",
+        rgPattern,
+        rgSearchTarget,
+      ],
+      { allowPartialError: !isFileTarget },
+    );
     const files: FileMatches[] = [];
     const out = res.stdout;
     let pos = 0;
@@ -743,18 +1318,120 @@ async function runTextOrRegexWithRg(
       totalMatches: 0,
       truncated: files.length > maxResults || cutShort(res),
       ...(rgTimedOut ? { budgetExceeded: true } : {}),
+      ...(rgPermissionDenied ? { permissionDenied: true } : {}),
     };
   }
 
   // Request perFileCap + 1 so hitting the per-file cap still shows as `truncated`.
   const maxCountArgs = query.multiline ? [] : ["--max-count", String(perFileCap + 1)];
-  let chosen: Array<{ rawFile: string; relFile: string; count: number }> = [];
+  let chosen: Array<{ rawFile: string; relFile: string; count: number }>;
   let truncated = false;
 
-  const byFile = new Map<string, Map<number, SearchLine>>();
+  if (isFileTarget) {
+    // Single-file searches have no multi-file thread ordering nondeterminism;
+    // skip the counting pass to avoid spawning rg twice.
+    chosen = [
+      {
+        rawFile: searchRoot,
+        relFile: relativeFile(baseCwd, searchRoot),
+        count: Number.POSITIVE_INFINITY,
+      },
+    ];
+  } else {
+    // rg reports files in thread order, so the kept files are chosen from per-file
+    // counts in path order, and only those files are searched for lines.
+    const counts = await runRg(
+      [
+        ...args,
+        ...maxCountArgs,
+        "--count",
+        "--with-filename",
+        "--null",
+        "--",
+        rgPattern,
+        rgSearchTarget,
+      ],
+      { allowPartialError: !isFileTarget },
+    );
+    const counted: Array<{ rawFile: string; relFile: string; count: number }> = [];
+    // The text after the last newline is empty or a record cut by the output budget.
+    for (const record of counts.stdout.split("\n").slice(0, -1)) {
+      const sep = record.lastIndexOf("\0");
+      const count = Number(record.slice(sep + 1));
+      if (sep <= 0 || !Number.isInteger(count) || count <= 0) continue;
+      const rawFile = record.slice(0, sep);
+      if (!matchesType(rawFile)) continue;
+      counted.push({ rawFile, relFile: relativeFile(baseCwd, rawFile), count });
+    }
+    counted.sort((a, b) => (a.relFile < b.relFile ? -1 : a.relFile > b.relFile ? 1 : 0));
 
-  const parseRgJsonStdout = (stdout: string) => {
-    for (const rawLine of stdout.split("\n")) {
+    // A multiline count is a lower bound on the matched lines, so the chosen files
+    // still cover maxResults.
+    chosen = [];
+    let coveredMatches = 0;
+    for (const item of counted) {
+      if (coveredMatches >= maxResults) break;
+      chosen.push(item);
+      coveredMatches += query.multiline ? item.count : Math.min(item.count, perFileCap);
+    }
+    truncated = cutShort(counts) || chosen.length < counted.length;
+    if (chosen.length === 0) {
+      return {
+        files: [],
+        totalMatches: 0,
+        truncated,
+        ...(rgTimedOut ? { budgetExceeded: true } : {}),
+        ...(rgPermissionDenied ? { permissionDenied: true } : {}),
+      };
+    }
+  }
+
+  // Pass compact relative paths (when inside baseCwd) and chunk arguments so
+  // large maxResults batches stay well below Windows' 32 KB CreateProcess limit.
+  const toRgArgPath = (rawFile: string): string => {
+    const rel = path.relative(baseCwd, path.resolve(baseCwd, rawFile));
+    const chosenPath =
+      rel && rel !== ".." && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel)
+        ? rel
+        : rawFile;
+    // Never pass bare "-" as a path argument (rg interprets "-" as stdin)
+    return chosenPath === "-" ? `.${path.sep}-` : chosenPath;
+  };
+  const rgChunks: string[][] = [];
+  let currentChunk: string[] = [];
+  let currentChunkChars = 0;
+  const maxArgChars = 20_000;
+  for (const item of chosen) {
+    const argPath = toRgArgPath(item.rawFile);
+    const est = argPath.length + 3;
+    if (currentChunk.length > 0 && currentChunkChars + est > maxArgChars) {
+      rgChunks.push(currentChunk);
+      currentChunk = [];
+      currentChunkChars = 0;
+    }
+    currentChunk.push(argPath);
+    currentChunkChars += est;
+  }
+  if (currentChunk.length > 0) rgChunks.push(currentChunk);
+
+  const byFile = new Map<string, Map<number, SearchLine>>();
+  const fileEncodings = new Map<string, TextFileEncoding>();
+  for (const chunk of rgChunks) {
+    const res = await runRg(
+      [
+        ...args,
+        ...maxCountArgs,
+        "--json",
+        ...(contextLines > 0 ? ["-C", String(contextLines)] : []),
+        "--",
+        rgPattern,
+        ...chunk,
+      ],
+      { allowPartialError: !isFileTarget },
+    );
+    if (cutShort(res)) truncated = true;
+
+    for (const rawLine of res.stdout.split("\n")) {
       if (!rawLine.trim()) continue;
       let ev: {
         type?: string;
@@ -776,11 +1453,27 @@ async function runTextOrRegexWithRg(
         (ev.data?.path?.bytes ? Buffer.from(ev.data.path.bytes, "base64").toString("utf8") : undefined);
       const lineNumber = ev.data?.line_number;
       const rawBuf = ev.data?.lines?.bytes ? Buffer.from(ev.data.lines.bytes, "base64") : null;
-      const rawText = ev.data?.lines?.text ?? (rawBuf ? rawBuf.toString("utf8") : "");
+      let rawText: string;
+      let lineEncoding: TextFileEncoding = "utf-8";
+      if (ev.data?.lines?.text !== undefined) {
+        rawText = ev.data.lines.text;
+      } else if (rawBuf) {
+        const decodedGb = tryDecodeGb18030Buffer(rawBuf);
+        if (decodedGb !== null) {
+          rawText = decodedGb;
+          lineEncoding = "gb18030";
+        } else {
+          rawText = rawBuf.toString("utf8");
+        }
+      } else {
+        rawText = "";
+      }
       if (!rawFile || typeof lineNumber !== "number") continue;
-      if (!matchesType(rawFile)) continue;
 
       const relFile = relativeFile(baseCwd, rawFile);
+      if (lineEncoding === "gb18030") {
+        fileEncodings.set(relFile, "gb18030");
+      }
       let lineMap = byFile.get(relFile);
       if (!lineMap) {
         lineMap = new Map<number, SearchLine>();
@@ -793,6 +1486,9 @@ async function runTextOrRegexWithRg(
         const isAsciiOnly = !utf8Buf && Buffer.byteLength(rawText, "utf8") === rawText.length;
         const byteToChar = (byteOffset: number): number => {
           if (byteOffset <= 0) return 0;
+          if (lineEncoding === "gb18030" && rawBuf) {
+            return decodeGb18030PrefixLength(rawBuf, byteOffset);
+          }
           if (isAsciiOnly) return Math.min(byteOffset, rawText.length);
           if (!utf8Buf) utf8Buf = Buffer.from(rawText, "utf8");
           const clamped = Math.min(byteOffset, utf8Buf.length);
@@ -842,109 +1538,6 @@ async function runTextOrRegexWithRg(
         }
       }
     }
-  };
-
-  // Fast single-pass rg --json directly on rgSearchTarget (halves process spawns and FS walks).
-  // Fall back to the deterministic 2-pass (--count -> --json) only if output exceeds the 2 MiB JSON cap.
-  const singlePass = await runRg([
-    ...args,
-    ...maxCountArgs,
-    "--json",
-    ...(contextLines > 0 ? ["-C", String(contextLines)] : []),
-    "--",
-    query.pattern,
-    isFileTarget ? searchRoot : rgSearchTarget,
-  ]);
-
-  if (!singlePass.truncated || isFileTarget) {
-    if (cutShort(singlePass)) truncated = true;
-    parseRgJsonStdout(singlePass.stdout);
-    const sortedRelFiles = [...byFile.keys()].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
-    chosen = sortedRelFiles.map((relFile) => ({
-      rawFile: relFile,
-      relFile,
-      count: Number.POSITIVE_INFINITY,
-    }));
-  } else {
-    // Broad match exceeded 2 MiB JSON buffer: use 2-pass count -> json for deterministic alphabetical ordering.
-    const counts = await runRg([
-      ...args,
-      ...maxCountArgs,
-      "--count",
-      "--with-filename",
-      "--null",
-      "--",
-      query.pattern,
-      rgSearchTarget,
-    ]);
-    const counted: Array<{ rawFile: string; relFile: string; count: number }> = [];
-    for (const record of counts.stdout.split("\n").slice(0, -1)) {
-      const sep = record.lastIndexOf("\0");
-      const count = Number(record.slice(sep + 1));
-      if (sep <= 0 || !Number.isInteger(count) || count <= 0) continue;
-      const rawFile = record.slice(0, sep);
-      if (!matchesType(rawFile)) continue;
-      counted.push({ rawFile, relFile: relativeFile(baseCwd, rawFile), count });
-    }
-    counted.sort((a, b) => (a.relFile < b.relFile ? -1 : a.relFile > b.relFile ? 1 : 0));
-
-    let coveredMatches = 0;
-    for (const item of counted) {
-      if (coveredMatches >= maxResults) break;
-      chosen.push(item);
-      coveredMatches += query.multiline ? item.count : Math.min(item.count, perFileCap);
-    }
-    truncated = cutShort(counts) || chosen.length < counted.length;
-    if (chosen.length === 0) {
-      return {
-        files: [],
-        totalMatches: 0,
-        truncated,
-        ...(rgTimedOut ? { budgetExceeded: true } : {}),
-      };
-    }
-
-    const toRgArgPath = (rawFile: string): string => {
-      const rel = path.relative(baseCwd, path.resolve(baseCwd, rawFile));
-      const chosenPath =
-        rel && rel !== ".." && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel)
-          ? rel
-          : rawFile;
-      return chosenPath === "-" ? `.${path.sep}-` : chosenPath;
-    };
-    const rgChunks: string[][] = [];
-    let currentChunk: string[] = [];
-    let currentChunkChars = 0;
-    const maxArgChars = 20_000;
-    for (const item of chosen) {
-      const argPath = toRgArgPath(item.rawFile);
-      const est = argPath.length + 3;
-      if (currentChunk.length > 0 && currentChunkChars + est > maxArgChars) {
-        rgChunks.push(currentChunk);
-        currentChunk = [];
-        currentChunkChars = 0;
-      }
-      currentChunk.push(argPath);
-      currentChunkChars += est;
-    }
-    if (currentChunk.length > 0) rgChunks.push(currentChunk);
-
-    for (const chunk of rgChunks) {
-      const res = await runRg(
-        [
-          ...args,
-          ...maxCountArgs,
-          "--json",
-          ...(contextLines > 0 ? ["-C", String(contextLines)] : []),
-          "--",
-          query.pattern,
-          ...chunk,
-        ],
-        { allowPartialError: true },
-      );
-      if (cutShort(res)) truncated = true;
-      parseRgJsonStdout(res.stdout);
-    }
   }
 
   // Keep matches in path and line order up to maxResults. Without multiline, a
@@ -987,7 +1580,12 @@ async function runTextOrRegexWithRg(
       }
     }
     if (kept === 0) continue;
-    files.push({ file: relFile, lines });
+    const encoding = fileEncodings.get(relFile);
+    files.push({
+      file: relFile,
+      lines,
+      ...(encoding === "gb18030" ? { encoding } : {}),
+    });
     totalMatches += kept;
   }
 
@@ -996,6 +1594,7 @@ async function runTextOrRegexWithRg(
     totalMatches,
     truncated,
     ...(rgTimedOut ? { budgetExceeded: true } : {}),
+    ...(rgPermissionDenied ? { permissionDenied: true } : {}),
   };
 }
 
@@ -1060,7 +1659,7 @@ async function runTextOrRegexWithNode(
   searchRoot: string,
   baseCwd: string,
   budget: QueryBudgetContext,
-): Promise<{ files: FileMatches[]; totalMatches: number; truncated: boolean; budgetExceeded?: boolean }> {
+): Promise<{ files: FileMatches[]; totalMatches: number; truncated: boolean; budgetExceeded?: boolean; permissionDenied?: boolean; permissionDeniedCount?: number }> {
   const maxResults = clampInt(query.maxResults, 1, 200, 40);
   const contextLines = clampInt(query.contextLines, 0, MAX_CONTEXT_LINES, 0);
   const flags = (query.caseSensitive === false ? "i" : "") + (query.multiline ? "gmsu" : "");
@@ -1092,13 +1691,20 @@ async function runTextOrRegexWithNode(
   }
 
   const summary = query.outputMode === "count" || query.outputMode === "files_with_matches";
+  const typeGlobs = resolveFileTypeGlobs(query.fileType);
   const matchesType = fileTypeMatcher(query.fileType);
   let discoveryTruncated = false;
   const globNegated = Boolean(query.glob && query.glob.startsWith("!"));
   const rawGlob = query.glob ? (globNegated ? query.glob.slice(1) : query.glob) : null;
   const globRegex = rawGlob ? globToRegExp(rawGlob) : null;
-  const globMatchesFile = (relPosix: string): boolean => {
+  const positiveGlob = rawGlob && !globNegated ? rawGlob : null;
+  const noiseFlags = resolveNoiseExcludeFlags(positiveGlob, typeGlobs);
+  const globMatchesFile = (relPosix: string, isSingleFileTarget = false): boolean => {
     if (!matchesType(relPosix)) return false;
+    if (!isSingleFileTarget) {
+      const base = relPosix.split("/").pop() ?? relPosix;
+      if (isNoiseExcludedBasename(base, noiseFlags)) return false;
+    }
     if (!globRegex) return true;
     let matched = globRegex.test(relPosix);
     // Also match basename when pattern has no slash (like '*.ts' or '!*.ts')
@@ -1113,16 +1719,15 @@ async function runTextOrRegexWithNode(
   const perFileCap = stat.isFile() ? maxResults : Math.min(maxResults, 50);
   let targetFiles: Array<{ abs: string; rel: string }>;
   let discoveryBudgetExceeded = false;
+  let permissionDeniedCount = 0;
   if (stat.isFile()) {
     const relPosix =
       toPosixPath(path.relative(baseCwd, searchRoot)) || path.basename(searchRoot);
-    targetFiles = globMatchesFile(relPosix)
+    targetFiles = globMatchesFile(relPosix, true)
       ? [{ abs: searchRoot, rel: relativeFile(baseCwd, searchRoot) }]
       : [];
   } else {
-    const includeHidden = Boolean(
-      rawGlob && !globNegated && patternTargetsHidden(rawGlob),
-    );
+    const includeHidden = shouldIncludeHidden(searchRoot, baseCwd, query.glob);
     let ignoreDirs: Set<string> | undefined;
     if (rawGlob && !globNegated) {
       const targeted = [...DEFAULT_IGNORE_DIRS].filter((dir) =>
@@ -1137,23 +1742,35 @@ async function runTextOrRegexWithNode(
     if (walkRemainingMs <= 0) {
       return { files: [], totalMatches: 0, truncated: true, budgetExceeded: true };
     }
+    // For a scoped search rg still evaluates slash-containing globs relative to cwd.
+    const rootRel = toPosixPath(path.relative(baseCwd, searchRoot));
+    const useFastPrefix = Boolean(
+      rootRel === "" || (!rootRel.startsWith("..") && !path.isAbsolute(rootRel)),
+    );
+    const globPrefix = useFastPrefix && rootRel && rawGlob?.includes("/") ? rootRel + "/" : "";
     const walked = await walkFiles(searchRoot, {
       maxFiles: 8000,
       includeHidden,
       ignoreDirs,
-      fileFilter: globMatchesFile,
+      fileFilter: (relPosix) => globMatchesFile(globPrefix + relPosix, false),
+      // rg --glob whitelists matching files, but still prunes ignored directories.
+      fileFilterOverridesIgnore: Boolean(positiveGlob),
+      requireGitForGitignore: true,
       timeoutMs: walkRemainingMs,
       maxDirs: budget.walkMaxDirs,
+      dirCache: budget.dirCache,
+      respectGitignore: true,
+      ignoreCache: budget.ignoreCache,
+      ignoreBoundaryRoot: baseCwd,
     });
     discoveryTruncated = walked.truncated;
     if (walked.timedOut || walked.dirsTruncated) {
       discoveryBudgetExceeded = true;
     }
+    if (walked.permissionDeniedCount) {
+      permissionDeniedCount += walked.permissionDeniedCount;
+    }
     // Precompute relative paths once in O(N) instead of O(N log N) inside sort.
-    const rootRel = toPosixPath(path.relative(baseCwd, searchRoot));
-    const useFastPrefix = Boolean(
-      rootRel === "" || (!rootRel.startsWith("..") && !path.isAbsolute(rootRel)),
-    );
     targetFiles = walked.files.map((rel) => {
       const abs = path.join(searchRoot, rel);
       const displayRel = useFastPrefix
@@ -1175,6 +1792,8 @@ async function runTextOrRegexWithNode(
     query.pattern.length > 0 &&
     !query.pattern.includes("\uFFFD");
   const patternBuf = canBufPrecheck ? Buffer.from(query.pattern, "utf8") : null;
+  const patternIsAscii =
+    patternBuf !== null && patternBuf.length === query.pattern.length;
   const canTextCaseInsensitivePrecheck =
     query.type === "text" &&
     query.caseSensitive === false &&
@@ -1206,6 +1825,7 @@ async function runTextOrRegexWithNode(
     relFile: string,
     allLines: string[],
     keptMatches: MatchedLineInfo[],
+    encoding?: TextFileEncoding,
   ): FileMatches => {
     const lineMap = new Map<number, SearchLine>();
     for (const match of keptMatches) {
@@ -1238,6 +1858,7 @@ async function runTextOrRegexWithNode(
     return {
       file: relFile,
       lines: [...lineMap.values()].sort((a, b) => a.lineNumber - b.lineNumber),
+      ...(encoding === "gb18030" ? { encoding } : {}),
     };
   };
 
@@ -1252,15 +1873,21 @@ async function runTextOrRegexWithNode(
     }
     const batch = targetFiles.slice(i, i + batchSize);
     const results = await Promise.all(
-      batch.map(async ({ abs: absFile, rel: relFile }): Promise<{ relFile: string; lines: string[]; matchedLines: MatchedLineInfo[]; count: number; fileTruncated: boolean } | null> => {
+      batch.map(async ({ abs: absFile, rel: relFile }): Promise<{ relFile: string; lines: string[]; matchedLines: MatchedLineInfo[]; count: number; fileTruncated: boolean; encoding: TextFileEncoding } | null> => {
         try {
           const st = await fs.stat(absFile);
           if (st.size > 2 * 1024 * 1024) return null;
           const buf = await fs.readFile(absFile);
           if (isLikelyBinary(buf)) return null;
-          if (patternBuf && buf.indexOf(patternBuf) === -1) return null;
+          if (patternBuf && buf.indexOf(patternBuf) === -1) {
+            if (patternIsAscii || isUtf8(buf)) return null;
+          }
 
-          const content = buf.toString("utf8");
+          const decoded = decodeTextBuffer(buf, {
+            filePath: absFile,
+            allowLegacyEncoding: true,
+          });
+          const content = decoded.content;
           if (canTextCaseInsensitivePrecheck && !regex.test(content)) return null;
           if (wholeFileRegex && (!regexHasDollar || buf.indexOf(0x0d) === -1)) {
             if (!wholeFileRegex.test(content)) return null;
@@ -1313,8 +1940,13 @@ async function runTextOrRegexWithNode(
             matchedLines,
             count,
             fileTruncated,
+            encoding: decoded.encoding,
           };
-        } catch {
+        } catch (err) {
+          const code = (err as NodeJS.ErrnoException | undefined)?.code;
+          if (code === "EACCES" || code === "EPERM") {
+            permissionDeniedCount++;
+          }
           return null;
         }
       }),
@@ -1327,7 +1959,12 @@ async function runTextOrRegexWithNode(
           truncated = true;
           break;
         }
-        files.push({ file: item.relFile, lines: [], count: item.count });
+        files.push({
+          file: item.relFile,
+          lines: [],
+          count: item.count,
+          ...(item.encoding === "gb18030" ? { encoding: item.encoding } : {}),
+        });
         continue;
       }
       if (item.fileTruncated) {
@@ -1337,13 +1974,13 @@ async function runTextOrRegexWithNode(
         const remaining = maxResults - totalMatches;
         if (remaining > 0) {
           const kept = item.matchedLines.slice(0, remaining);
-          files.push(buildFileMatches(item.relFile, item.lines, kept));
+          files.push(buildFileMatches(item.relFile, item.lines, kept, item.encoding));
           totalMatches += kept.length;
         }
         truncated = true;
         break;
       }
-      files.push(buildFileMatches(item.relFile, item.lines, item.matchedLines));
+      files.push(buildFileMatches(item.relFile, item.lines, item.matchedLines, item.encoding));
       totalMatches += item.matchedLines.length;
     }
   }
@@ -1353,6 +1990,7 @@ async function runTextOrRegexWithNode(
     totalMatches,
     truncated: truncated || anyFileTruncated || discoveryTruncated,
     ...(discoveryBudgetExceeded || scanTimedOut ? { budgetExceeded: true } : {}),
+    ...(permissionDeniedCount > 0 ? { permissionDenied: true, permissionDeniedCount } : {}),
   };
 }
 
@@ -1474,10 +2112,12 @@ async function runGlobQuery(
   const maxResults = clampInt(query.maxResults, 1, 300, 80);
   const pattern = query.pattern.trim() || "**/*";
   const matcher = globToRegExp(pattern);
+  const matchesType = fileTypeMatcher(query.fileType);
   const matchBasename = !pattern.includes("/");
-  const includeHidden = patternTargetsHidden(pattern);
+  const includeHidden = shouldIncludeHidden(searchRoot, baseCwd, pattern);
 
   if (isFileTarget) {
+    if (!matchesType(searchRoot)) return "(no files matched)";
     const rel = toPosixPath(path.relative(baseCwd, searchRoot)) || path.basename(searchRoot);
     const base = path.basename(searchRoot);
     const matched = matcher.test(rel) || (matchBasename && matcher.test(base));
@@ -1497,12 +2137,23 @@ async function runGlobQuery(
   }
 
   const scanLimit = Math.max(maxResults + 1, 2000);
+  const unignoreGitignoreDir = !pattern.startsWith("!")
+    ? (dirName: string) => globTargetsDir(pattern, dirName)
+    : undefined;
   const walked = await walkFiles(searchRoot, {
     maxFiles: scanLimit,
     includeHidden,
     timeoutMs: walkRemainingMs,
     maxDirs: budget.walkMaxDirs,
+    dirCache: budget.dirCache,
+    respectGitignore: true,
+    ignoreCache: budget.ignoreCache,
+    ignoreBoundaryRoot: baseCwd,
+    unignoreGitignoreDir,
+    // A literal path is explicit. Wildcard file discovery still honors ignores.
+    fileFilterOverridesIgnore: !matchBasename && !/[*?\[{}]/.test(pattern),
     fileFilter: (relPosix) => {
+      if (!matchesType(relPosix)) return false;
       if (matcher.test(relPosix)) return true;
       if (matchBasename) {
         const base = relPosix.split("/").pop() ?? relPosix;
@@ -1531,7 +2182,13 @@ async function runGlobQuery(
       includeHidden,
       timeoutMs: fallbackRemainingMs,
       maxDirs: budget.walkMaxDirs,
+      dirCache: budget.dirCache,
+      respectGitignore: true,
+      ignoreCache: budget.ignoreCache,
+      ignoreBoundaryRoot: baseCwd,
+      unignoreGitignoreDir,
       fileFilter: (relPosix) => {
+        if (!matchesType(relPosix)) return false;
         const base = relPosix.split("/").pop() ?? relPosix;
         return fallback.match(relPosix, base);
       },
@@ -1569,43 +2226,90 @@ async function runFuzzyQuery(
   const pattern = query.pattern.trim();
   if (!pattern) throw new Error("Fuzzy pattern must not be blank");
   const matchesType = fileTypeMatcher(query.fileType);
+  const globNegated = Boolean(query.glob && query.glob.startsWith("!"));
+  const rawGlob = query.glob ? (globNegated ? query.glob.slice(1) : query.glob) : null;
+  const globRe = rawGlob ? globToRegExp(rawGlob) : null;
+  const matchesCandidate = (relPosix: string): boolean => {
+    if (!matchesType(relPosix)) return false;
+    if (!globRe) return true;
+    const hit =
+      globRe.test(relPosix) ||
+      (!rawGlob!.includes("/") && globRe.test(relPosix.split("/").pop() ?? relPosix));
+    return globNegated ? !hit : hit;
+  };
+  const includeHidden = shouldIncludeHidden(searchRoot, baseCwd, pattern, query.glob);
   const maxResults = clampInt(query.maxResults, 1, 200, 30);
   const walkRemainingMs = getEffectiveWalkTimeoutMs(budget);
   if (!isFileTarget && walkRemainingMs <= 0) {
     return "(no files matched before scan budget reached — narrow 'path')";
   }
-  let walked: WalkResult;
-  if (isFileTarget) {
-    walked = { files: [searchRoot], truncated: false, timedOut: false, dirsTruncated: false };
-  } else {
-    const cacheKey = `${searchRoot}\0${(query.fileType ?? "").trim().toLowerCase()}`;
-    let cached = budget.fuzzyWalkCache?.get(cacheKey);
-    if (!cached) {
-      cached = walkFiles(searchRoot, {
+  const indexGen = getWorkspaceFileIndexGeneration();
+  const unignoreGitignoreDir =
+    rawGlob && !globNegated
+      ? (dirName: string) => globTargetsDir(rawGlob, dirName)
+      : undefined;
+  const walked = isFileTarget
+    ? { files: [searchRoot], truncated: false, timedOut: false, dirsTruncated: false }
+    : await walkFiles(searchRoot, {
         maxFiles: 8000,
-        fileFilter: matchesType,
+        includeHidden,
+        fileFilter: matchesCandidate,
+        fileFilterOverridesIgnore: Boolean(rawGlob && !globNegated),
         timeoutMs: walkRemainingMs,
         maxDirs: budget.walkMaxDirs,
+        dirCache: budget.dirCache,
+        respectGitignore: true,
+        ignoreCache: budget.ignoreCache,
+        ignoreBoundaryRoot: baseCwd,
+        unignoreGitignoreDir,
       });
-      budget.fuzzyWalkCache?.set(cacheKey, cached);
-    }
-    walked = await cached;
+  if (
+    !isFileTarget &&
+    !query.fileType &&
+    !query.glob &&
+    !walked.truncated &&
+    !walked.timedOut &&
+    !walked.dirsTruncated
+  ) {
+    const realRootDir = await fs.realpath(searchRoot).catch(() => searchRoot);
+    storeWorkspaceFileIndex(
+      {
+        rootDir: searchRoot,
+        realRootDir,
+        includeHidden,
+        respectGitignore: true,
+        files: walked.files,
+        truncated: false,
+        timedOut: false,
+        dirsTruncated: false,
+        createdAtMs: Date.now(),
+      },
+      indexGen,
+    );
   }
-  const candidates = walked.files
-    .filter(matchesType)
-    .map((file) => relativeFile(baseCwd, path.resolve(searchRoot, file)));
+  // At the workspace root walkFiles already returned filtered, cwd-relative
+  // POSIX paths. Rebuilding each path twice is costly across concurrent queries.
+  const candidates = !isFileTarget && searchRoot === baseCwd
+    ? walked.files
+    : walked.files
+        .map((file) => relativeFile(baseCwd, path.resolve(searchRoot, file)))
+        .filter((rel) => !isFileTarget || matchesCandidate(rel));
   const { matches, totalMatched } = rankFuzzyPaths(pattern, candidates, maxResults);
   const budgetHit = Boolean(walked.timedOut || walked.dirsTruncated);
   if (matches.length === 0) {
-    return budgetHit
-      ? "(no files matched before scan budget reached — narrow 'path')"
+    if (budgetHit) {
+      return "(no files matched before scan budget reached — narrow 'path')";
+    }
+    return walked.truncated
+      ? "(no files matched in first 8000 scanned files; narrow 'path' or 'fileType')"
       : "(no files matched)";
   }
   const body = matches.map((match) => match.path).join("\n");
   const budgetNote = budgetHit ? "; scan budget reached — narrow 'path'" : "";
-  const footer = walked.truncated || totalMatched > maxResults
-    ? `\n... [truncated; showing ${matches.length} files${budgetNote}]`
-    : "";
+  const footer =
+    walked.truncated || totalMatched > maxResults
+      ? `\n... [truncated; showing ${matches.length} files${budgetNote}]`
+      : "";
   return body + footer;
 }
 
@@ -1638,9 +2342,9 @@ function hardenGitExecArgs(validatedArgs: string[]): string[] {
   const rest = validatedArgs.slice(2);
   let subArgs = rest;
 
-  if (subcmd === "diff" || subcmd === "log" || subcmd === "show") {
+  if (subcmd === "diff" || subcmd === "log" || subcmd === "show" || subcmd === "rev-list") {
     subArgs = ["--no-ext-diff", "--no-textconv", ...rest];
-  } else if (subcmd === "blame") {
+  } else if (subcmd === "blame" || subcmd === "grep") {
     subArgs = ["--no-textconv", ...rest];
   } else if (subcmd === "remote") {
     const remoteSubIdx = rest.findIndex((a) => !a.startsWith("-"));
@@ -1686,6 +2390,8 @@ function hardenGitExecArgs(validatedArgs: string[]): string[] {
   return [
     "--no-optional-locks",
     "-c",
+    "core.alternateRefsCommand=",
+    "-c",
     "core.fsmonitor=false",
     "-c",
     "core.quotePath=false",
@@ -1699,6 +2405,8 @@ function hardenGitExecArgs(validatedArgs: string[]): string[] {
     "gpg.ssh.program=false",
     "-c",
     "gpg.x509.program=false",
+    "-c",
+    "grep.fallbackToNoIndex=false",
     "--no-pager",
     ...(subcmd ? [subcmd, ...subArgs] : subArgs),
   ];
@@ -1729,6 +2437,14 @@ async function runGitQuery(
     throw new Error("git query timed out");
   }
   if (res.exitCode !== 0) {
+    if (
+      gitArgs[1] === "grep" &&
+      res.exitCode === 1 &&
+      !res.stderr.trim() &&
+      !res.stdout.trim()
+    ) {
+      return "(no matches)";
+    }
     const msg = (res.stderr || res.stdout).trim();
     throw new Error(msg || `git exited with code ${res.exitCode}`);
   }
@@ -1813,7 +2529,7 @@ function formatFileMatches(
       const sep = l.isMatch ? ":" : "-";
       return `  ${l.lineNumber}${sep} ${formatLineSnippet(l)}`;
     });
-    blocks.push(`${fm.file}\n${lines.join("\n")}`);
+    blocks.push(`${formatMatchedFileHeader(fm)}\n${lines.join("\n")}`);
   }
   const footer = truncated ? `\n... [truncated at ${totalMatches} matches]` : "";
   return `${blocks.join("\n")}${footer}`;
@@ -1867,7 +2583,7 @@ function buildTruncatedNotice(
         ? "in 1 file"
         : `across ${totalFiles} files`;
   if (omittedContextOnly) {
-    return `\n... [truncated: showed all ${shownMatches} ${shownMatches === 1 ? "match" : "matches"} ${filesLabel}; omitted context lines${maxResultsTruncated ? `; capped at ${totalMatches} matches` : ""}]`;
+    return `\n... [truncated: showed all ${shownMatches} ${shownMatches === 1 ? "match" : "matches"} ${filesLabel}; omitted context lines${maxResultsTruncated ? `; capped at ${totalMatches} ${totalMatches === 1 ? "match" : "matches"}` : ""}]`;
   }
   return `\n... [truncated: showed ${shownMatches} of ${totalLabel} matches ${filesLabel}]`;
 }
@@ -1956,11 +2672,12 @@ function formatBudgetedContentSection(params: {
       }
     }
     if (matchEntries.length === 0 || !firstMatchLine) continue;
+    const displayFile = formatMatchedFileHeader(fm);
     states.push({
-      file: fm.file,
+      file: displayFile,
       headerCost: {
-        chars: 1 + fm.file.length,
-        bytes: 1 + Buffer.byteLength(fm.file, "utf8"),
+        chars: 1 + displayFile.length,
+        bytes: 1 + Buffer.byteLength(displayFile, "utf8"),
       },
       matchEntries,
       contextEntries,
@@ -2018,7 +2735,7 @@ function formatBudgetedContentSection(params: {
       shownFiles += 1;
     }
   } else {
-    const worstTruncNotice = measureCost(
+    const stdTruncNotice = measureCost(
       buildTruncatedNotice(
         actualTotalMatches,
         actualTotalMatches,
@@ -2028,6 +2745,23 @@ function formatBudgetedContentSection(params: {
         false,
       ),
     );
+    const ctxTruncNotice =
+      totalContextCount > 0
+        ? measureCost(
+            buildTruncatedNotice(
+              actualTotalMatches,
+              actualTotalMatches,
+              totalFiles,
+              totalFiles,
+              maxResultsTruncated,
+              true,
+            ),
+          )
+        : stdTruncNotice;
+    const worstTruncNotice = {
+      chars: Math.max(stdTruncNotice.chars, ctxTruncNotice.chars),
+      bytes: Math.max(stdTruncNotice.bytes, ctxTruncNotice.bytes),
+    };
     const minOmittedNotice =
       totalFiles > 1
         ? measureCost(
@@ -2114,6 +2848,96 @@ function formatBudgetedContentSection(params: {
         }
       }
       break;
+    }
+
+    if (shownFiles === 0) {
+      const minimalTruncNotice = measureCost("\n... [truncated]");
+      const canOmitNoticeForSingleExactMatch =
+        totalFiles === 1 &&
+        states[0]!.matchEntries.length === 1 &&
+        !maxResultsTruncated &&
+        totalContextCount > 0;
+      const fallbackReserves: TextCost[] = [];
+      if (
+        stdTruncNotice.chars < worstTruncNotice.chars ||
+        stdTruncNotice.bytes < worstTruncNotice.bytes
+      ) {
+        fallbackReserves.push(stdTruncNotice);
+      }
+      if (
+        minimalTruncNotice.chars < stdTruncNotice.chars ||
+        minimalTruncNotice.bytes < stdTruncNotice.bytes
+      ) {
+        fallbackReserves.push(minimalTruncNotice);
+      }
+      if (canOmitNoticeForSingleExactMatch) {
+        fallbackReserves.push({ chars: 0, bytes: 0 });
+      }
+      const st = states[0]!;
+      const first = st.matchEntries[0]!;
+      const markerCost = measureCost(fileOmissionMarker(st.matchEntries.length - 1));
+      const omitReserves: TextCost[] =
+        totalFiles > 1
+          ? [minOmittedNotice, { chars: 0, bytes: 0 }]
+          : [{ chars: 0, bytes: 0 }];
+
+      outer: for (const truncRes of fallbackReserves) {
+        for (const omitRes of omitReserves) {
+          const addChars = st.headerCost.chars + first.cost.chars + markerCost.chars;
+          const addBytes = st.headerCost.bytes + first.cost.bytes + markerCost.bytes;
+          if (
+            usedChars + addChars + truncRes.chars + omitRes.chars <= charBudget &&
+            usedBytes + addBytes + truncRes.bytes + omitRes.bytes <= byteBudget
+          ) {
+            st.shownMatches = 1;
+            st.selectedLineNums.add(first.lineNumber);
+            usedChars += addChars;
+            usedBytes += addBytes;
+            shownMatches += 1;
+            shownFiles += 1;
+            break outer;
+          }
+          const availLineChars =
+            charBudget -
+            usedChars -
+            st.headerCost.chars -
+            markerCost.chars -
+            truncRes.chars -
+            omitRes.chars -
+            1;
+          const availLineBytes =
+            byteBudget -
+            usedBytes -
+            st.headerCost.bytes -
+            markerCost.bytes -
+            truncRes.bytes -
+            omitRes.bytes -
+            1;
+          const shrunk = fitShrunkMatchLine(
+            st.firstMatchLine,
+            availLineChars,
+            availLineBytes,
+          );
+          if (shrunk) {
+            const shrunkCost: TextCost = {
+              chars: 1 + shrunk.length,
+              bytes: 1 + Buffer.byteLength(shrunk, "utf8"),
+            };
+            st.matchEntries[0] = {
+              ...st.matchEntries[0]!,
+              formatted: shrunk,
+              cost: shrunkCost,
+            };
+            st.shownMatches = 1;
+            st.selectedLineNums.add(st.matchEntries[0]!.lineNumber);
+            usedChars += st.headerCost.chars + shrunkCost.chars + markerCost.chars;
+            usedBytes += st.headerCost.bytes + shrunkCost.bytes + markerCost.bytes;
+            shownMatches += 1;
+            shownFiles += 1;
+            break outer;
+          }
+        }
+      }
     }
 
     if (shownFiles === 0) {
@@ -2346,51 +3170,185 @@ function formatBudgetedContentSection(params: {
     }
   }
 
-  const result = `${parts.join("")}${omittedFilesLine}${truncLine}`;
-  if (result.length <= charBudget && Buffer.byteLength(result, "utf8") <= byteBudget) {
+  const bodyText = parts.join("");
+  const fitsBudget = (candidate: string): boolean =>
+    candidate.length <= charBudget &&
+    Buffer.byteLength(candidate, "utf8") <= byteBudget;
+
+  const result = `${bodyText}${omittedFilesLine}${truncLine}`;
+  if (fitsBudget(result)) {
     return result;
+  }
+  if (omittedContextOnly) {
+    const compactTrunc = buildTruncatedNotice(
+      shownMatches,
+      actualTotalMatches,
+      shownFiles,
+      totalFiles,
+      maxResultsTruncated,
+      false,
+    );
+    const compactResult = `${bodyText}${omittedFilesLine}${compactTrunc}`;
+    if (fitsBudget(compactResult)) {
+      return compactResult;
+    }
+  }
+  if (truncLine) {
+    const minimalTrunc = "\n... [truncated]";
+    const withOmitted = `${bodyText}${omittedFilesLine}${minimalTrunc}`;
+    if (fitsBudget(withOmitted)) {
+      return withOmitted;
+    }
+    if (omittedFilesLine) {
+      const withoutOmitted = `${bodyText}${minimalTrunc}`;
+      if (fitsBudget(withoutOmitted)) {
+        return withoutOmitted;
+      }
+    }
+  }
+  if (omittedContextOnly && !maxResultsTruncated && fitsBudget(bodyText)) {
+    return bodyText;
   }
   return null;
 }
 
+const VALID_SEARCH_QUERY_TYPES = new Set<string>([
+  "text",
+  "regex",
+  "glob",
+  "fuzzy",
+  "git",
+  "symbol",
+  "related",
+]);
+
+class QuerySchemaError extends Error {}
+
 interface ExecutedQuerySection {
   text: string;
   header: string;
+  schemaError?: boolean;
+  customFit?: (charBudget: number, byteBudget: number) => string | null;
   contentResult?: {
     files: FileMatches[];
     totalMatches: number;
     truncated: boolean;
     contextLines: number;
+    permissionDenied?: boolean;
+  };
+}
+
+function wrapCustomFitWithPermNote(
+  customFit: ExecutedQuerySection["customFit"],
+  permNote: string,
+): ExecutedQuerySection["customFit"] {
+  if (!customFit || !permNote) return customFit;
+  const noteBytes = Buffer.byteLength(permNote, "utf8");
+  return (charBudget, byteBudget) => {
+    if (charBudget <= permNote.length || byteBudget <= noteBytes) {
+      return customFit(charBudget, byteBudget);
+    }
+    const fitted = customFit(charBudget - permNote.length, byteBudget - noteBytes);
+    return fitted !== null ? `${fitted}${permNote}` : null;
   };
 }
 
 async function executeSingleQuery(
-  query: SearchQuery,
+  rawQuery: SearchQuery,
   index: number,
   baseCwd: string,
   useRg: boolean,
   budget: QueryBudgetContext,
 ): Promise<ExecutedQuerySection> {
-  const header = `## Query ${index + 1} [${query.type}] ${query.pattern}${query.path ? ` (in ${query.path})` : ""}`;
+  // Normalize null optional fields emitted by OpenAI strict-schema hosts (e.g. Codex / Pi)
+  const rawRecord = rawQuery as unknown as Record<string, unknown>;
+  const query: SearchQuery = {
+    ...rawQuery,
+    ...(rawRecord.path === null ? { path: undefined } : {}),
+    ...(rawRecord.cwd === null ? { cwd: undefined } : {}),
+    ...(rawRecord.glob === null ? { glob: undefined } : {}),
+    ...(rawRecord.fileType === null ? { fileType: undefined } : {}),
+    ...(rawRecord.multiline === null ? { multiline: undefined } : {}),
+    ...(rawRecord.enclosing === null ? { enclosing: undefined } : {}),
+    ...(rawRecord.caseSensitive === null ? { caseSensitive: undefined } : {}),
+    ...(rawRecord.outputMode === null || rawRecord.outputMode === ""
+      ? { outputMode: undefined }
+      : {}),
+    ...(rawRecord.sortBy === null || rawRecord.sortBy === "" ? { sortBy: undefined } : {}),
+    ...(rawRecord.contextLines === null ? { contextLines: undefined } : {}),
+    ...(rawRecord.maxResults === null ? { maxResults: undefined } : {}),
+  };
+  const pathStr = typeof query.path === "string" && query.path.trim() ? query.path.trim() : "";
+  const cwdStr = typeof query.cwd === "string" && query.cwd.trim() ? query.cwd.trim() : "";
+  const effectivePath = pathStr || cwdStr || undefined;
+  const header = `## Query ${index + 1} [${query.type}] ${query.pattern}${effectivePath ? ` (in ${effectivePath})` : ""}`;
   try {
     if (!query.pattern || typeof query.pattern !== "string") {
-      throw new Error(
+      throw new QuerySchemaError(
         withValidationExample(
           "Query 'pattern' must be a non-empty string",
           TOOL_VALIDATION_EXAMPLES.batch_search,
         ),
       );
     }
+    if (query.path !== undefined && typeof query.path !== "string") {
+      throw new QuerySchemaError(
+        withValidationExample(
+          "Query 'path' must be a string path",
+          TOOL_VALIDATION_EXAMPLES.batch_search,
+        ),
+      );
+    }
+    if (query.cwd !== undefined && typeof query.cwd !== "string") {
+      throw new QuerySchemaError(
+        withValidationExample(
+          "Query 'cwd' must be a string path",
+          TOOL_VALIDATION_EXAMPLES.batch_search,
+        ),
+      );
+    }
+    if (query.glob !== undefined && typeof query.glob !== "string") {
+      throw new QuerySchemaError(
+        withValidationExample(
+          "Query 'glob' must be a string",
+          TOOL_VALIDATION_EXAMPLES.batch_search,
+        ),
+      );
+    }
+    if (query.fileType !== undefined && typeof query.fileType !== "string") {
+      throw new QuerySchemaError(
+        withValidationExample(
+          "fileType must be a string",
+          TOOL_VALIDATION_EXAMPLES.batch_search,
+        ),
+      );
+    }
     if (query.multiline !== undefined && typeof query.multiline !== "boolean") {
-      throw new Error(
+      throw new QuerySchemaError(
         withValidationExample(
           "multiline must be a boolean",
           TOOL_VALIDATION_EXAMPLES.batch_search,
         ),
       );
     }
+    if (query.enclosing !== undefined && typeof query.enclosing !== "boolean") {
+      throw new QuerySchemaError(
+        withValidationExample(
+          "enclosing must be a boolean",
+          TOOL_VALIDATION_EXAMPLES.batch_search,
+        ),
+      );
+    }
+    if (query.caseSensitive !== undefined && typeof query.caseSensitive !== "boolean") {
+      throw new QuerySchemaError(
+        withValidationExample(
+          "caseSensitive must be a boolean",
+          TOOL_VALIDATION_EXAMPLES.batch_search,
+        ),
+      );
+    }
     if (query.outputMode !== undefined && !["content", "files_with_matches", "count"].includes(query.outputMode)) {
-      throw new Error(
+      throw new QuerySchemaError(
         withValidationExample(
           "Invalid outputMode",
           TOOL_VALIDATION_EXAMPLES.batch_search,
@@ -2398,19 +3356,38 @@ async function executeSingleQuery(
       );
     }
     if (query.sortBy !== undefined && !["path", "mtime"].includes(query.sortBy)) {
-      throw new Error(
+      throw new QuerySchemaError(
         withValidationExample(
           "Invalid sortBy",
           TOOL_VALIDATION_EXAMPLES.batch_search,
         ),
       );
     }
-    const searchRoot = query.path ? resolvePath(query.path, baseCwd) : baseCwd;
+    if (typeof query.type !== "string" || !VALID_SEARCH_QUERY_TYPES.has(query.type)) {
+      throw new QuerySchemaError(
+        withValidationExample(
+          `Unsupported query type: ${String(query.type)}`,
+          TOOL_VALIDATION_EXAMPLES.batch_search,
+        ),
+      );
+    }
+    if (query.type === "symbol" && !query.pattern.trim()) {
+      throw new QuerySchemaError(
+        withValidationExample(
+          "Symbol 'pattern' must be a non-empty identifier",
+          TOOL_VALIDATION_EXAMPLES.batch_search,
+        ),
+      );
+    }
+    const searchRoot = effectivePath ? resolvePath(effectivePath, baseCwd) : baseCwd;
     let targetStat;
     try {
       targetStat = await fs.stat(searchRoot);
-    } catch {
-      throw new Error(`Path does not exist: ${query.path || baseCwd}`);
+    } catch (err) {
+      const hint = isEnoentError(err)
+        ? await formatDidYouMeanSuffix(searchRoot, baseCwd, { allowDirs: true })
+        : "";
+      throw new Error(`Path does not exist: ${effectivePath || baseCwd}${hint}`);
     }
 
     if (query.type === "git") {
@@ -2429,7 +3406,91 @@ async function executeSingleQuery(
       return { header, text: `${header}\n${out}` };
     }
 
-    if (query.type === "text" || query.type === "regex") {
+    const filterDeniedMatches = <T extends { files: FileMatches[] }>(res: T): T => {
+      if (res.files.length === 0) return res;
+      const filtered = res.files.filter((fm) => !isFastPathDenied(resolvePath(fm.file, baseCwd)));
+      return filtered.length === res.files.length ? res : { ...res, files: filtered };
+    };
+
+    const runContentSearch = async (q: SearchQuery, root: string) => {
+      if (useRg) {
+        try {
+          return filterDeniedMatches(await runTextOrRegexWithRg(q, root, baseCwd, budget));
+        } catch (err) {
+          if (err instanceof Error && err.message.startsWith("rg spawn error:")) {
+            return filterDeniedMatches(await runTextOrRegexWithNode(q, root, baseCwd, budget));
+          } else if (
+            err instanceof Error &&
+            q.type === "regex" &&
+            /unrecognized escape sequence/i.test(err.message)
+          ) {
+            // Older ripgrep (< 14.0) rejects harmless ASCII punctuation identity escapes (`\/`, `\:`, etc.).
+            // Retry rg with context-aware sanitization first; only fall back to Node if rg still rejects
+            // preserved safe identity escapes and the pattern has no genuinely invalid escapes (e.g. `\q`).
+            const analysis = analyzeRgIdentityEscapes(q.pattern);
+            if (analysis.sanitized !== q.pattern) {
+              try {
+                return filterDeniedMatches(await runTextOrRegexWithRg(
+                  q,
+                  root,
+                  baseCwd,
+                  budget,
+                  analysis.sanitized,
+                ));
+              } catch (retryErr) {
+                if (retryErr instanceof Error && retryErr.message.startsWith("rg spawn error:")) {
+                  return filterDeniedMatches(await runTextOrRegexWithNode(q, root, baseCwd, budget));
+                } else if (
+                  retryErr instanceof Error &&
+                  /unrecognized escape sequence/i.test(retryErr.message) &&
+                  analysis.hasPreservedSafeIdentityEscape &&
+                  !analysis.hasUnknownEscape
+                ) {
+                  return filterDeniedMatches(await runTextOrRegexWithNode(
+                    { ...q, pattern: analysis.sanitized },
+                    root,
+                    baseCwd,
+                    budget,
+                  ));
+                } else {
+                  throw retryErr;
+                }
+              }
+            } else if (
+              analysis.hasPreservedSafeIdentityEscape &&
+              !analysis.hasUnknownEscape
+            ) {
+              return filterDeniedMatches(await runTextOrRegexWithNode(q, root, baseCwd, budget));
+            } else {
+              throw err;
+            }
+          } else {
+            throw err;
+          }
+        }
+      }
+      return filterDeniedMatches(await runTextOrRegexWithNode(q, root, baseCwd, budget));
+    };
+
+    if (query.type === "related") {
+      const related = await runRelatedQuery({
+        header,
+        pattern: query.pattern,
+        baseCwd,
+        searchRoot: targetStat.isDirectory() ? searchRoot : baseCwd,
+        remainingMs: getRemainingMs(budget.callDeadline),
+        searchText: async (needle, root, maxResults) => {
+          const res = await runContentSearch(
+            { type: "text", pattern: needle, maxResults, contextLines: 0 },
+            root,
+          );
+          return res.files;
+        },
+      });
+      return { header, text: related.text, customFit: related.customFit };
+    }
+
+    if (query.type === "symbol" || query.type === "text" || query.type === "regex") {
       if (query.type === "regex") {
         const flags = (query.caseSensitive === false ? "i" : "") + (query.multiline ? "gmsu" : "");
         const guard = checkRegexSafety(query.pattern, { flags });
@@ -2437,30 +3498,87 @@ async function executeSingleQuery(
           throw new Error(guard.reason);
         }
       }
-      let res;
-      if (useRg) {
-        try {
-          res = await runTextOrRegexWithRg(query, searchRoot, baseCwd, budget);
-        } catch (err) {
-          // Only fallback on spawn error; surface regex errors directly
-          if (err instanceof Error && err.message.startsWith("rg spawn error:")) {
-            res = await runTextOrRegexWithNode(query, searchRoot, baseCwd, budget);
-          } else {
-            throw err;
-          }
-        }
-      } else {
-        res = await runTextOrRegexWithNode(query, searchRoot, baseCwd, budget);
+      const isSymbol = query.type === "symbol";
+      const symName = isSymbol ? query.pattern.trim() : "";
+      if (isSymbol && !symName) {
+        throw new Error(
+          withValidationExample(
+            "Symbol 'pattern' must be a non-empty identifier",
+            TOOL_VALIDATION_EXAMPLES.batch_search,
+          ),
+        );
       }
+      const summaryMode =
+        query.outputMode === "count" || query.outputMode === "files_with_matches";
+      const requestedMax = clampInt(query.maxResults, 1, 200, 40);
+      const execQuery: SearchQuery = isSymbol
+        ? {
+            ...query,
+            type: "regex",
+            pattern: buildSymbolRegexPattern(symName),
+            multiline: false,
+            maxResults: summaryMode ? requestedMax : Math.max(requestedMax, 200),
+            contextLines: 0,
+          }
+        : query.enclosing && !summaryMode
+          ? { ...query, contextLines: 0 }
+          : query;
+      const res = await runContentSearch(execQuery, searchRoot);
       const budgetNote = res.budgetExceeded ? "; scan budget reached — narrow 'path' or 'glob'" : "";
-      if (query.outputMode === "count" || query.outputMode === "files_with_matches") {
-        const body = res.files.map(({ file, count }) => query.outputMode === "count"
-          ? `${file}: ${count} ${query.multiline ? "matches" : "matching lines"}`
-          : file).join("\n") || (res.budgetExceeded ? "(no matches before scan budget reached — narrow 'path' or 'glob')" : "(no matches)");
+      const permNote = res.permissionDenied ? PERMISSION_DENIED_WARNING : "";
+      if (summaryMode) {
+        const body = res.files.map((fm) => {
+          const displayFile = formatMatchedFileHeader(fm);
+          return query.outputMode === "count"
+            ? `${displayFile}: ${fm.count} ${!isSymbol && query.multiline ? "matches" : "matching lines"}`
+            : displayFile;
+        }).join("\n") || (res.budgetExceeded ? "(no matches before scan budget reached — narrow 'path' or 'glob')" : "(no matches)");
         const footer = res.truncated && res.files.length > 0
           ? `\n... [truncated; showing ${res.files.length} files${budgetNote}]`
           : "";
-        return { header, text: `${header}\n${body}${footer}` };
+        return { header, text: `${header}\n${body}${footer}${permNote}` };
+      }
+      if (query.enclosing) {
+        const sec = await buildEnclosingSection({
+          header,
+          baseCwd,
+          files: res.files,
+          extractSymbols,
+          ...(isSymbol
+            ? {
+                symbolMode: {
+                  symbol: symName,
+                  caseSensitive: query.caseSensitive !== false,
+                  maxResults: requestedMax,
+                },
+              }
+            : {}),
+          scanTruncated: res.truncated,
+          budgetExceeded: res.budgetExceeded,
+          useOutlineCache: true,
+        });
+        return {
+          header,
+          text: `${sec.text}${permNote}`,
+          customFit: wrapCustomFitWithPermNote(sec.customFit, permNote),
+        };
+      }
+      if (isSymbol) {
+        const sec = buildSymbolSection({
+          header,
+          files: res.files,
+          symbol: symName,
+          caseSensitive: query.caseSensitive !== false,
+          maxResults: requestedMax,
+          scanTruncated: res.truncated,
+          budgetExceeded: res.budgetExceeded,
+          formatSnippet: formatLineSnippet,
+        });
+        return {
+          header,
+          text: `${sec.text}${permNote}`,
+          customFit: wrapCustomFitWithPermNote(sec.customFit, permNote),
+        };
       }
       const formattedBody =
         res.files.length === 0 && res.budgetExceeded
@@ -2469,7 +3587,7 @@ async function executeSingleQuery(
             (res.budgetExceeded && res.files.length > 0
               ? "\n... [scan budget reached — narrow 'path' or 'glob']"
               : "");
-      const text = `${header}\n${formattedBody}`;
+      const text = `${header}\n${formattedBody}${permNote}`;
       return {
         header,
         text,
@@ -2480,20 +3598,39 @@ async function executeSingleQuery(
                 totalMatches: res.totalMatches,
                 truncated: res.truncated,
                 contextLines: clampInt(query.contextLines, 0, MAX_CONTEXT_LINES, 0),
+                ...(res.permissionDenied ? { permissionDenied: true } : {}),
               }
             : undefined,
       };
     }
 
-    throw new Error(
+    throw new QuerySchemaError(
       withValidationExample(
         `Unsupported query type: ${String(query.type)}`,
         TOOL_VALIDATION_EXAMPLES.batch_search,
       ),
     );
   } catch (err) {
-    return { header, text: `${header}\nERROR: ${err instanceof Error ? err.message : String(err)}` };
+    return {
+      header,
+      text: `${header}\nERROR: ${err instanceof Error ? err.message : String(err)}`,
+      ...(err instanceof QuerySchemaError ? { schemaError: true } : {}),
+    };
   }
+}
+
+export type SearchEngineMode = "auto" | "rg" | "node";
+
+/**
+ * Normalizes `AGY_FAST_SEARCH_ENGINE` (`auto` | `rg` | `node`).
+ * Unset or unrecognized values fail open to `"auto"`.
+ */
+export function parseSearchEngineMode(raw: string | undefined): SearchEngineMode {
+  const norm = (raw ?? "").trim().toLowerCase();
+  if (norm === "node" || norm === "rg" || norm === "auto") {
+    return norm;
+  }
+  return "auto";
 }
 
 export async function runBatchSearch(
@@ -2586,12 +3723,19 @@ export async function runBatchSearch(
 
   const maxChars = clampInt(input.maxChars, 500, DEFAULT_INLINE_MAX_BYTES, 24_000);
   const maxBytes = DEFAULT_INLINE_MAX_BYTES;
-  const textQueryCount = queries.filter(
-    (q) => q.type === "text" || q.type === "regex",
-  ).length;
-  const needsTextSearch = textQueryCount > 0;
+  const needsTextSearch = queries.some(
+    (q) =>
+      q.type === "text" ||
+      q.type === "regex" ||
+      q.type === "symbol" ||
+      q.type === "related",
+  );
+  const engineMode = parseSearchEngineMode(process.env.AGY_FAST_SEARCH_ENGINE);
   const useRg =
-    needsTextSearch && !options.forceNodeFallback && (await isRipgrepAvailable());
+    engineMode !== "node" &&
+    needsTextSearch &&
+    !options.forceNodeFallback &&
+    (await isRipgrepAvailable());
 
   const callTimeoutMs =
     options.callTimeoutMs !== undefined &&
@@ -2611,14 +3755,34 @@ export async function runBatchSearch(
     options.walkMaxDirs > 0
       ? Math.max(1, Math.trunc(options.walkMaxDirs))
       : DEFAULT_WALK_MAX_DIRS;
-  const cpus = typeof os.availableParallelism === "function" ? os.availableParallelism() : 4;
-  const rgThreads = textQueryCount > 1 ? Math.max(1, Math.floor(cpus / Math.min(textQueryCount, 4))) : undefined;
+  const walkQueryCount = queries.reduce((count, q) => {
+    if (q.type === "glob" || q.type === "fuzzy") return count + 1;
+    if (
+      !useRg &&
+      (q.type === "text" || q.type === "regex" || q.type === "symbol" || q.type === "related")
+    ) {
+      return count + 1;
+    }
+    return count;
+  }, 0);
+  const hasGlobFallbackCandidate =
+    walkQueryCount === 1 &&
+    queries.some(
+      (q) =>
+        q.type === "glob" &&
+        typeof q.pattern === "string" &&
+        buildGlobFallbackPlan(q.pattern.trim() || "**/*") !== null,
+    );
   const budget: QueryBudgetContext = {
     callDeadline: Date.now() + callTimeoutMs,
     walkTimeoutMs,
     walkMaxDirs,
-    rgThreads,
-    fuzzyWalkCache: new Map(),
+    ...(walkQueryCount >= 2 || hasGlobFallbackCandidate
+      ? { dirCache: new Map<string, Promise<WalkDirEntry[] | null>>() }
+      : {}),
+    ...(walkQueryCount >= 1
+      ? { ignoreCache: new Map<string, Promise<GitignoreRule[]>>() }
+      : {}),
   };
 
   const executed = await Promise.all(
@@ -2669,22 +3833,46 @@ export async function runBatchSearch(
       finalSections = executed.map((ex, idx) => {
         const charBudget = charBudgets[idx] ?? 0;
         const byteBudget = byteBudgets[idx] ?? 0;
-        if (
-          !ex.contentResult ||
-          (rawCharLens[idx]! <= charBudget && rawByteLens[idx]! <= byteBudget)
-        ) {
+        if (rawCharLens[idx]! <= charBudget && rawByteLens[idx]! <= byteBudget) {
           return ex.text;
         }
+        if (ex.customFit) {
+          return ex.customFit(charBudget, byteBudget) ?? ex.text;
+        }
+        if (!ex.contentResult) {
+          return ex.text;
+        }
+        const permNote = ex.contentResult.permissionDenied ? PERMISSION_DENIED_WARNING : "";
+        const permNoteBytes = permNote ? Buffer.byteLength(permNote, "utf8") : 0;
+        const reservePerm = Boolean(
+          permNote && charBudget > permNote.length && byteBudget > permNoteBytes,
+        );
         const budgeted = formatBudgetedContentSection({
           header: ex.header,
           files: ex.contentResult.files,
           totalMatches: ex.contentResult.totalMatches,
           maxResultsTruncated: ex.contentResult.truncated,
           contextLines: ex.contentResult.contextLines,
-          charBudget,
-          byteBudget,
+          charBudget: reservePerm ? charBudget - permNote.length : charBudget,
+          byteBudget: reservePerm ? byteBudget - permNoteBytes : byteBudget,
         });
-        return budgeted ?? ex.text;
+        if (budgeted !== null) return reservePerm ? `${budgeted}${permNote}` : budgeted;
+        if (ex.contentResult.contextLines > 0) {
+          const matchOnlyFiles: FileMatches[] = ex.contentResult.files
+            .map((fm) => ({
+              ...fm,
+              lines: fm.lines.filter((l) => l.isMatch),
+            }))
+            .filter((fm) => fm.lines.length > 0);
+          if (matchOnlyFiles.length > 0) {
+            return `${ex.header}\n${formatFileMatches(
+              matchOnlyFiles,
+              ex.contentResult.totalMatches,
+              ex.contentResult.truncated,
+            )}${permNote}`;
+          }
+        }
+        return ex.text;
       });
     }
 
@@ -2731,6 +3919,9 @@ export async function runBatchSearch(
     return renderFittedSections(targetMaxChars, targetMaxBytes);
   };
 
+  const allSchemaErrors =
+    executed.length > 0 && executed.every((ex) => ex.schemaError === true);
+
   const initialFitted = renderFittedSections(maxChars, maxBytes);
   const wasTruncated = overBaseChars || overBaseBytes || initialFitted !== joined;
 
@@ -2757,7 +3948,7 @@ export async function runBatchSearch(
           withFooter.length <= maxChars &&
           Buffer.byteLength(withFooter, "utf8") <= maxBytes
         ) {
-          return { text: withFooter, isError: false };
+          return { text: withFooter, isError: allSchemaErrors };
         }
       }
     }
@@ -2765,13 +3956,8 @@ export async function runBatchSearch(
 
   return {
     text: renderWithOptionalTip(maxChars, maxBytes, wasTruncated),
-    isError: false,
+    isError: allSchemaErrors,
   };
-}
-
-function patternTargetsHidden(pattern: string): boolean {
-  const normalized = pattern.replace(/\\/g, "/").replace(/^(?:\.\/)+/, "");
-  return /(?:^|[/,{])\.[^./]/.test(normalized);
 }
 
 function globTargetsDir(glob: string, dir: string): boolean {

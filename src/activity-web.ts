@@ -376,6 +376,7 @@ export function createActivityWebRouter(options: ActivityWebOptions): ActivityWe
     }
     res.json({
       checkpoints: checkpointStore ? checkpointStore.listCheckpoints(30) : [],
+      pendingCheckpoints: checkpointStore ? checkpointStore.listPendingCheckpoints(10) : [],
     });
   });
 
@@ -801,6 +802,7 @@ export function createActivityWebRouter(options: ActivityWebOptions): ActivityWe
     const calls = activity.listCalls({ mcpSessionId: sessionFilter, limit: 100 });
     const approvals = hitl ? hitl.listApprovals(30) : [];
     const checkpoints = checkpointStore ? checkpointStore.listCheckpoints(20) : [];
+    const pendingCheckpoints = checkpointStore ? checkpointStore.listPendingCheckpoints(10) : [];
     const snapshots = snapshotStore ? snapshotStore.listSnapshots(30) : [];
     const plans = planStore ? planStore.listActive() : [];
     const stats = activity.getBottleneckStats(holdMs);
@@ -817,6 +819,7 @@ export function createActivityWebRouter(options: ActivityWebOptions): ActivityWe
         calls,
         approvals,
         checkpoints,
+        pendingCheckpoints,
         snapshots,
         plans,
         stats,
@@ -934,6 +937,7 @@ function renderDashboardHtml(data: {
   calls: ReturnType<ActivityStore["listCalls"]>;
   approvals: HitlApprovalRecord[];
   checkpoints: CheckpointMeta[];
+  pendingCheckpoints?: CheckpointMeta[];
   snapshots: FileSnapshotMeta[];
   plans: SessionPlan[];
   stats: BottleneckStats;
@@ -1015,6 +1019,7 @@ function renderDashboardHtml(data: {
     : data.checkpoints.map((c) => `<div class="ckpt-item">
         <div class="snap-row">
           <span class="badge ${c.kind === "git" ? "ok" : "warn"}">${c.kind.toUpperCase()}</span>
+          ${c.status === "pending" ? `<span class="badge err">PENDING</span>` : c.status === "aborted" ? `<span class="badge warn">ABORTED</span>` : ""}
           <strong class="tool">#${c.id}</strong>
           <span class="snap-path">${esc(c.summary)}</span>
           <span class="meta">${c.fileCount} files · ${esc(c.mcpSessionId.slice(0, 8))} · ${new Date(c.createdAt).toISOString().replace("T", " ").slice(0, 19)}Z</span>
@@ -1023,6 +1028,16 @@ function renderDashboardHtml(data: {
         </div>
         <div id="ckpt-diff-${c.id}" class="diff-box" hidden></div>
       </div>`).join("\n");
+
+  const pendingWrites = data.pendingCheckpoints ?? [];
+  const pendingWritesBannerHtml = pendingWrites.length === 0
+    ? ""
+    : `<div id="pending-writes-banner" class="pause-banner" style="display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;">
+      <span>偵測到 ${pendingWrites.length} 筆未完成的多檔寫入交易（可能因程式中斷造成）：#${pendingWrites.map((p) => p.id).join(", #")}，請確認變更或一鍵還原。</span>
+      <div style="display:flex;gap:8px;flex-wrap:wrap;">
+        ${pendingWrites.map((p) => `<form method="post" action="${WORKSPACE_WEB_PATH}/api/checkpoints/${p.id}/undo" style="margin:0"><button class="btn" type="submit">還原 #${p.id}</button></form>`).join("")}
+      </div>
+    </div>`;
 
   const snapshotsHtml = data.snapshots.length === 0
     ? `<p class="empty">No file snapshots recorded yet.</p>`
@@ -1157,6 +1172,7 @@ function renderDashboardHtml(data: {
     <div id="writes-paused-banner" class="pause-banner"${data.writesPaused ? "" : " hidden"}>
       <span>緊急暫停寫入（Kill Switch）已開啟：所有遠端寫入與指令執行已凍結，唯讀查詢與強制終止任務仍可使用。</span>
     </div>
+    ${pendingWritesBannerHtml}
     <div id="pairing-code-box" class="pairing-box" hidden>
       <span>一次性 OAuth 配對碼（限用一次）：</span>
       <code id="pairing-code-value" class="pairing-code"></code>

@@ -18,7 +18,7 @@ import { HitlGate } from "./hitl-gate.js";
 import { logEvent, requestIp, requestPath } from "./logger.js";
 import { McpHubManager } from "./mcp-hub.js";
 import { SingleUserOAuthProvider } from "./oauth-provider.js";
-import { redactSecrets } from "./security.js";
+import { redactSecrets, registerRuntimeSecret } from "./security.js";
 import { shutdownHttpServer } from "./server-shutdown.js";
 import { SkillRegistry } from "./skills.js";
 import { CheckpointStore } from "./checkpoint-store.js";
@@ -40,6 +40,8 @@ export async function createServer(
   config: ServerConfig = loadConfig(),
   options: CreateServerOptions = {},
 ): Promise<RunningServer> {
+  registerRuntimeSecret(config.oauth.ownerToken);
+  registerRuntimeSecret(config.agy.multimodal?.visionApi.apiKey);
   const app = express();
   if (config.logging.trustProxy !== false) {
     app.set("trust proxy", config.logging.trustProxy);
@@ -336,7 +338,7 @@ export async function createServer(
             content: [
               {
                 type: "text" as const,
-                text: redactSecrets(error instanceof Error ? error.message : String(error)),
+                text: redactSecrets(error instanceof Error ? error.message : String(error), "output"),
               },
             ],
             isError: true,

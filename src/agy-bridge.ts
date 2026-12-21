@@ -216,6 +216,9 @@ export class AgyBridge {
         allowedRoots: options.security.allowedRoots,
         readOnlyAllowedRoots: options.security.readOnlyAllowedRoots,
         deniedPaths: options.security.deniedPaths,
+        ...(options.security.allowedWriteGlobs && options.security.allowedWriteGlobs.length > 0
+          ? { allowedWriteGlobs: options.security.allowedWriteGlobs }
+          : {}),
       };
       this.shellSandbox = options.security.shellSandbox;
     }
@@ -343,11 +346,17 @@ export class AgyBridge {
         `Unknown workspace "${trimmed}". Configured workspaces: ${available.join(", ")}`,
       );
     }
+    const globalWriteGlobs = this.securityConfig?.allowedWriteGlobs ?? [];
+    const wsWriteGlobs = profile.allowedWriteGlobs ?? [];
+    const writeFenceLayers: Array<readonly string[]> = [];
+    if (globalWriteGlobs.length > 0) writeFenceLayers.push(globalWriteGlobs);
+    if (wsWriteGlobs.length > 0) writeFenceLayers.push(wsWriteGlobs);
     const policy: PathGuardPolicy = {
       workspace: profile.path,
       allowedRoots: [profile.path, ...profile.allowedRoots],
       readOnlyAllowedRoots: this.securityConfig?.readOnlyAllowedRoots,
       deniedPaths: this.securityConfig?.deniedPaths ?? [],
+      ...(writeFenceLayers.length > 0 ? { writeFenceLayers } : {}),
     };
     return { name: trimmed, workspace: profile.path, policy };
   }

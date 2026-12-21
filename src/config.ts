@@ -68,6 +68,7 @@ export interface DiagnosticsConfig {
 export interface WorkspaceProfileConfig {
   path: string;
   allowedRoots: string[];
+  allowedWriteGlobs?: string[];
 }
 
 export { SECURITY_PROFILES, TOOL_POLICIES, type SecurityProfile, type ToolPolicy };
@@ -77,6 +78,7 @@ export interface SecurityConfig {
   toolPolicies?: Record<string, ToolPolicy>;
   allowedRoots: string[];
   readOnlyAllowedRoots?: string[];
+  allowedWriteGlobs?: string[];
   deniedPaths: string[];
   hitl: HitlConfig;
   shellSandbox?: ShellSandboxConfig;
@@ -256,6 +258,9 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): ServerConfig {
       readOnlyAllowedRoots: stored.skills.enabled
         ? resolveSkillCandidateRoots(stored.skills)
         : [],
+      allowedWriteGlobs: env.DEVSPACE_ALLOWED_WRITE_GLOBS
+        ? env.DEVSPACE_ALLOWED_WRITE_GLOBS.split(",").map((s) => s.trim()).filter(Boolean)
+        : stored.security.allowedWriteGlobs,
       deniedPaths: Array.from(
         new Set([
           ...stored.security.deniedPaths,
@@ -291,6 +296,9 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): ServerConfig {
         {
           path: resolve(expandHomePath(ws.path)),
           allowedRoots: (ws.allowedRoots ?? []).map((r) => resolve(expandHomePath(r))),
+          ...(ws.allowedWriteGlobs && ws.allowedWriteGlobs.length > 0
+            ? { allowedWriteGlobs: ws.allowedWriteGlobs }
+            : {}),
         },
       ]),
     ),

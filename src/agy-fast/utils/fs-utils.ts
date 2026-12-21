@@ -1,11 +1,18 @@
 import { AsyncLocalStorage } from "node:async_hooks";
-import { promises as fs, type Dirent } from "node:fs";
+import { promises as fs, type Stats } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { isPathDenied, resolveCanonicalPath } from "../../security.js";
+import {
+  isGitignored,
+  loadAncestorIgnoreContext,
+  loadDirIgnoreRules,
+  type GitignoreRule,
+} from "./gitignore.js";
 
 export interface FastFsSecurityContext {
   deniedPaths?: readonly string[];
+  workspace?: string;
 }
 
 const fastFsSecurityStorage = new AsyncLocalStorage<FastFsSecurityContext>();
@@ -21,7 +28,7 @@ export function isFastPathDenied(targetPath: string): boolean {
   const ctx = fastFsSecurityStorage.getStore();
   const denied = ctx?.deniedPaths;
   if (!denied || denied.length === 0) return false;
-  return isPathDenied(resolveCanonicalPath(targetPath), denied);
+  return isPathDenied(resolveCanonicalPath(targetPath), denied, { workspace: ctx?.workspace });
 }
 
 export const DEFAULT_IGNORE_DIRS = new Set([
@@ -77,16 +84,121 @@ export function isLikelyBinary(buf: Buffer): boolean {
   return false;
 }
 
+export type TextFileEncoding = "utf-8" | "utf-16le" | "utf-16be" | "gb18030";
+
 export interface TextFileContent {
   content: string;
   /** UTF-8 BOM-stripped text (same coordinate space as `content`) retaining original line endings. */
   rawContent: string;
+  encoding: TextFileEncoding;
   eol: "\r\n" | "\n";
   mixedEol: boolean;
   hasBom: boolean;
   size: number;
   mode: number;
   rawBuffer: Buffer;
+  stat?: Stats;
+}
+
+export interface ReadTextFileOptions {
+  decodeUtf16?: boolean;
+  /**
+   * Allow read-only fallback to legacy encodings (currently strict `gb18030`)
+   * when strict UTF-8 decoding fails. Never enable this on write paths.
+   */
+  allowLegacyEncoding?: boolean;
+}
+
+export interface DecodeTextBufferOptions extends ReadTextFileOptions {
+  filePath?: string;
+}
+
+export interface DecodedTextBuffer {
+  content: string;
+  encoding: TextFileEncoding;
+  hasBom: boolean;
+}
+
+export class NonUtf8FileError extends Error {
+  readonly detectedEncoding: "gb18030" | null;
+  readonly filePath?: string;
+
+  constructor(
+    message: string,
+    detectedEncoding: "gb18030" | null,
+    filePath?: string,
+  ) {
+    super(message);
+    this.name = "NonUtf8FileError";
+    this.detectedEncoding = detectedEncoding;
+    this.filePath = filePath;
+  }
+}
+
+let cachedStrictUtf8Decoder: TextDecoder | undefined;
+let cachedStrictGb18030Decoder: TextDecoder | null | undefined;
+let cachedLossyGb18030Decoder: TextDecoder | null | undefined;
+
+function getStrictUtf8Decoder(): TextDecoder {
+  if (cachedStrictUtf8Decoder === undefined) {
+    cachedStrictUtf8Decoder = new TextDecoder("utf-8", {
+      fatal: true,
+      ignoreBOM: true,
+    });
+  }
+  return cachedStrictUtf8Decoder;
+}
+
+function getStrictGb18030Decoder(): TextDecoder | null {
+  if (cachedStrictGb18030Decoder !== undefined) {
+    return cachedStrictGb18030Decoder;
+  }
+  try {
+    cachedStrictGb18030Decoder = new TextDecoder("gb18030", { fatal: true });
+  } catch {
+    cachedStrictGb18030Decoder = null;
+  }
+  return cachedStrictGb18030Decoder;
+}
+
+function getLossyGb18030Decoder(): TextDecoder | null {
+  if (cachedLossyGb18030Decoder !== undefined) {
+    return cachedLossyGb18030Decoder;
+  }
+  try {
+    cachedLossyGb18030Decoder = new TextDecoder("gb18030");
+  } catch {
+    cachedLossyGb18030Decoder = null;
+  }
+  return cachedLossyGb18030Decoder;
+}
+
+/**
+ * Strictly decodes `buf` as GB18030 when supported by Node ICU and free of
+ * embedded NUL characters; returns `null` if invalid or unsupported.
+ */
+export function tryDecodeGb18030Buffer(buf: Buffer): string | null {
+  const decoder = getStrictGb18030Decoder();
+  if (!decoder) return null;
+  try {
+    const decoded = decoder.decode(buf);
+    if (decoded.includes("\0")) return null;
+    return decoded;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Returns the UTF-16 character length of the first `byteLength` bytes of a
+ * GB18030-encoded buffer (used to convert byte offsets from ripgrep JSON output).
+ */
+export function decodeGb18030PrefixLength(buf: Buffer, byteLength: number): number {
+  const clamped = Math.max(0, Math.min(byteLength, buf.length));
+  if (clamped === 0) return 0;
+  const slice = buf.subarray(0, clamped);
+  const decoder = getLossyGb18030Decoder();
+  return decoder ? decoder.decode(slice).length : slice.toString("utf8").length;
 }
 
 export function hasUtf8Bom(buf: Buffer): boolean {
@@ -129,11 +241,90 @@ function decodeUtf16Payload(
   return text;
 }
 
+export function decodeTextBuffer(
+  buf: Buffer,
+  options: DecodeTextBufferOptions = {},
+): DecodedTextBuffer {
+  const label = options.filePath ?? "<buffer>";
+  const utf16Bom = detectUtf16Bom(buf);
+  if (utf16Bom && !options.decodeUtf16) {
+    throw new Error(
+      `UTF-16 encoded file is not supported (convert to UTF-8 first): ${label} [${utf16Bom}]`,
+    );
+  }
+  if (!utf16Bom && isLikelyBinary(buf)) {
+    throw new Error(`Binary file cannot be read as text: ${label}`);
+  }
+  if (utf16Bom) {
+    // Read-only callers may decode BOM-marked UTF-16 (e.g. Windows PowerShell 5.1 `>` output).
+    return {
+      content: decodeUtf16Payload(buf.subarray(2), utf16Bom, label),
+      encoding: utf16Bom === "UTF-16 LE" ? "utf-16le" : "utf-16be",
+      hasBom: false,
+    };
+  }
+
+  const hasBom = hasUtf8Bom(buf);
+  const payload = hasBom ? buf.subarray(3) : buf;
+  try {
+    const content = getStrictUtf8Decoder().decode(payload);
+    return { content, encoding: "utf-8", hasBom };
+  } catch {
+    // Strict UTF-8 failed; handle legacy encoding or reject cleanly.
+  }
+
+  const gbDecoder = getStrictGb18030Decoder();
+  if (!options.allowLegacyEncoding) {
+    const detected = tryDecodeGb18030Buffer(buf) !== null ? "gb18030" : null;
+    if (detected === "gb18030") {
+      throw new NonUtf8FileError(
+        `File is not valid UTF-8 (detected gb18030 / legacy encoding; convert to UTF-8 first): ${label}`,
+        "gb18030",
+        options.filePath,
+      );
+    }
+    throw new NonUtf8FileError(
+      `File is not valid UTF-8 (convert to UTF-8 first): ${label}`,
+      null,
+      options.filePath,
+    );
+  }
+
+  if (!gbDecoder) {
+    // Node built without full ICU — degrade gracefully to lossy UTF-8.
+    return {
+      content: payload.toString("utf8"),
+      encoding: "utf-8",
+      hasBom,
+    };
+  }
+
+  let decoded: string;
+  try {
+    decoded = gbDecoder.decode(buf);
+  } catch {
+    throw new Error(
+      `File is not valid UTF-8 or gb18030 (cannot decode legacy/corrupt bytes): ${label}`,
+    );
+  }
+  if (decoded.includes("\0")) {
+    throw new Error(`Binary file cannot be read as text: ${label}`);
+  }
+  return {
+    content: decoded,
+    encoding: "gb18030",
+    hasBom: false,
+  };
+}
+
 export async function readTextFile(
   filePath: string,
   maxBytes = 10 * 1024 * 1024,
-  options: { decodeUtf16?: boolean } = {},
+  options: ReadTextFileOptions = {},
 ): Promise<TextFileContent> {
+  if (isFastPathDenied(filePath)) {
+    throw new Error(`security: access denied for path "${filePath}"`);
+  }
   const stat = await fs.stat(filePath);
   if (!stat.isFile()) {
     throw new Error(`Not a regular file: ${filePath}`);
@@ -144,20 +335,11 @@ export async function readTextFile(
     );
   }
   const buf = await fs.readFile(filePath);
-  const utf16Bom = detectUtf16Bom(buf);
-  if (utf16Bom && !options.decodeUtf16) {
-    throw new Error(
-      `UTF-16 encoded file is not supported (convert to UTF-8 first): ${filePath} [${utf16Bom}]`,
-    );
-  }
-  if (!utf16Bom && isLikelyBinary(buf)) {
-    throw new Error(`Binary file cannot be read as text: ${filePath}`);
-  }
-  const hasBom = !utf16Bom && hasUtf8Bom(buf);
-  // Read-only callers may decode BOM-marked UTF-16 (e.g. Windows PowerShell 5.1 `>` output).
-  const rawContent = utf16Bom
-    ? decodeUtf16Payload(buf.subarray(2), utf16Bom, filePath)
-    : (hasBom ? buf.subarray(3) : buf).toString("utf8");
+  const { content: rawContent, encoding, hasBom } = decodeTextBuffer(buf, {
+    filePath,
+    decodeUtf16: options.decodeUtf16,
+    allowLegacyEncoding: options.allowLegacyEncoding,
+  });
   let crlfCount = 0;
   let lfOnlyCount = 0;
   for (let i = 0; i < rawContent.length; i++) {
@@ -171,12 +353,14 @@ export async function readTextFile(
   return {
     content: rawContent,
     rawContent,
+    encoding,
     eol,
     mixedEol,
     hasBom,
     size: stat.size,
     mode: stat.mode & 0o7777,
     rawBuffer: buf,
+    stat,
   };
 }
 
@@ -314,6 +498,19 @@ function splitBraceAlternatives(inner: string): string[] {
   return parts;
 }
 
+export interface WalkDirEntry {
+  name: string;
+  isDirectory: boolean;
+  isFile: boolean;
+  isSymbolicLink?: boolean;
+}
+
+const DEFAULT_MAX_DIR_CACHE_ENTRIES = 10_000;
+const sharedDirCachePermissionDenied = new WeakMap<
+  Map<string, Promise<WalkDirEntry[] | null>>,
+  Set<string>
+>();
+
 export interface WalkOptions {
   maxFiles?: number;
   maxDepth?: number;
@@ -324,6 +521,22 @@ export interface WalkOptions {
   timeoutMs?: number;
   /** Optional cap on visited directories (readdir calls) to prevent runaway walks when few files match. */
   maxDirs?: number;
+  /** Optional per-call directory listing cache shared across concurrent walks. */
+  dirCache?: Map<string, Promise<WalkDirEntry[] | null>>;
+  /** Optional max number of directory entries stored in dirCache (default 10_000). */
+  maxDirCacheEntries?: number;
+  /** Respect `.gitignore`, `.ignore`, `.rgignore`, and `.git/info/exclude` during traversal. */
+  respectGitignore?: boolean;
+  /** Like rg, only apply .gitignore inside a repository. .ignore and .rgignore always apply. */
+  requireGitForGitignore?: boolean;
+  /** An explicit positive glob can select an ignored file in a visible directory. */
+  fileFilterOverridesIgnore?: boolean;
+  /** Optional per-call cache of parsed ignore files shared across concurrent walks. */
+  ignoreCache?: Map<string, Promise<GitignoreRule[]>>;
+  /** Optional ancestor boundary (e.g. `cwd`) for non-git `.ignore`/`.rgignore` inheritance. */
+  ignoreBoundaryRoot?: string;
+  /** Optional predicate exempting explicitly glob-targeted directories from gitignore pruning. */
+  unignoreGitignoreDir?: (dirName: string, relPosix: string) => boolean;
 }
 
 export interface WalkResult {
@@ -331,17 +544,30 @@ export interface WalkResult {
   truncated: boolean;
   timedOut?: boolean;
   dirsTruncated?: boolean;
+  permissionDeniedCount?: number;
 }
 
 export async function walkFiles(
   rootDir: string,
   options: WalkOptions = {},
 ): Promise<WalkResult> {
+  const resolvedRoot = path.resolve(rootDir);
   const maxFiles = Math.max(0, Math.trunc(options.maxFiles ?? 5000));
   const maxDepth = options.maxDepth ?? 32;
   const includeHidden = options.includeHidden ?? false;
   const ignoreDirs = options.ignoreDirs ?? DEFAULT_IGNORE_DIRS;
   const fileFilter = options.fileFilter;
+  const dirCache = options.dirCache;
+  const respectGitignore = options.respectGitignore ?? false;
+  const ignoreCache = options.ignoreCache;
+  const ignoreBoundaryRoot = options.ignoreBoundaryRoot;
+  const unignoreGitignoreDir = options.unignoreGitignoreDir;
+  const maxDirCacheEntries =
+    options.maxDirCacheEntries !== undefined &&
+    Number.isFinite(options.maxDirCacheEntries) &&
+    options.maxDirCacheEntries >= 0
+      ? Math.trunc(options.maxDirCacheEntries)
+      : DEFAULT_MAX_DIR_CACHE_ENTRIES;
   const timeoutMs =
     options.timeoutMs !== undefined &&
     Number.isFinite(options.timeoutMs) &&
@@ -361,6 +587,18 @@ export async function walkFiles(
   let filesTruncated = false;
   let timedOut = false;
   let dirsTruncated = false;
+  let permissionDeniedCount = 0;
+  let permissionDeniedDirs: Set<string>;
+  if (dirCache) {
+    let shared = sharedDirCachePermissionDenied.get(dirCache);
+    if (!shared) {
+      shared = new Set<string>();
+      sharedDirCachePermissionDenied.set(dirCache, shared);
+    }
+    permissionDeniedDirs = shared;
+  } else {
+    permissionDeniedDirs = new Set<string>();
+  }
   let visitedDirs = 0;
 
   // Global concurrency semaphore caps simultaneous fs.readdir calls across all
@@ -417,16 +655,45 @@ export async function walkFiles(
   timeoutTimer?.unref();
 
   type ReadDirOutcome =
-    | { status: "scanned"; entries: Dirent[] }
+    | { status: "scanned"; entries: WalkDirEntry[] }
+    | { status: "eacces" }
     | { status: "error" }
     | { status: "dirs_limit" }
     | { status: "timed_out" }
     | { status: "stopped" };
 
+  const wakeNextWaiter = (): void => {
+    if (truncated || (maxDirs !== null && visitedDirs >= maxDirs)) {
+      drainWaiters();
+    } else if (activeReaddirs < MAX_CONCURRENT_READDIRS) {
+      const next = waitQueue.shift();
+      if (next) next();
+    }
+  };
+
+  const consumeCached = async (
+    dir: string,
+    cached: Promise<WalkDirEntry[] | null>,
+  ): Promise<ReadDirOutcome> => {
+    visitedDirs++;
+    if (maxDirs !== null && visitedDirs >= maxDirs) {
+      drainWaiters();
+    }
+    const entries = await cached;
+    if (entries === null) {
+      return permissionDeniedDirs.has(dir) ? { status: "eacces" } : { status: "error" };
+    }
+    return { status: "scanned", entries };
+  };
+
   const readDirBounded = async (dir: string): Promise<ReadDirOutcome> => {
     if (!canStartRead()) return { status: stoppedStatus() };
     if (maxDirs !== null && visitedDirs >= maxDirs) {
       return { status: "dirs_limit" };
+    }
+    const initialCached = dirCache?.get(dir);
+    if (initialCached !== undefined) {
+      return consumeCached(dir, initialCached);
     }
     while (activeReaddirs >= MAX_CONCURRENT_READDIRS) {
       await new Promise<void>((resolve) => waitQueue.push(resolve));
@@ -434,10 +701,12 @@ export async function walkFiles(
       if (maxDirs !== null && visitedDirs >= maxDirs) {
         return { status: "dirs_limit" };
       }
-    }
-    if (!canStartRead()) return { status: stoppedStatus() };
-    if (maxDirs !== null && visitedDirs >= maxDirs) {
-      return { status: "dirs_limit" };
+      const waitedCached = dirCache?.get(dir);
+      if (waitedCached !== undefined) {
+        const outcomePromise = consumeCached(dir, waitedCached);
+        wakeNextWaiter();
+        return outcomePromise;
+      }
     }
     visitedDirs++;
     if (maxDirs !== null && visitedDirs >= maxDirs) {
@@ -445,65 +714,170 @@ export async function walkFiles(
     }
     activeReaddirs++;
     try {
-      const entries = await fs.readdir(dir, { withFileTypes: true });
+      const willCache = Boolean(dirCache && dirCache.size < maxDirCacheEntries);
+      let fetchPermDenied = false;
+      const fetchPromise: Promise<WalkDirEntry[] | null> = fs
+        .readdir(dir, { withFileTypes: true })
+        .then((dirents) => {
+          const mapped: WalkDirEntry[] = dirents.map((entry) => ({
+            name: entry.name,
+            isDirectory: entry.isDirectory(),
+            isFile: entry.isFile(),
+            isSymbolicLink: entry.isSymbolicLink(),
+          }));
+          mapped.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
+          return mapped;
+        })
+        .catch((err) => {
+          const code = (err as NodeJS.ErrnoException | undefined)?.code;
+          if (code === "EACCES" || code === "EPERM") {
+            fetchPermDenied = true;
+            if (willCache) {
+              permissionDeniedDirs.add(dir);
+            }
+          }
+          return null;
+        });
+      if (willCache && dirCache) {
+        dirCache.set(dir, fetchPromise);
+      }
+      const entries = await fetchPromise;
+      if (entries === null) {
+        return fetchPermDenied || permissionDeniedDirs.has(dir)
+          ? { status: "eacces" }
+          : { status: "error" };
+      }
       return { status: "scanned", entries };
-    } catch {
-      return { status: "error" };
     } finally {
       activeReaddirs--;
-      if (truncated || (maxDirs !== null && visitedDirs >= maxDirs)) {
-        drainWaiters();
-      } else {
-        const next = waitQueue.shift();
-        if (next) next();
-      }
+      wakeNextWaiter();
     }
   };
 
+  const runBoundedIgnoreIo = async <T>(fn: () => Promise<T>): Promise<T | null> => {
+    if (!canStartRead()) return null;
+    while (activeReaddirs >= MAX_CONCURRENT_READDIRS) {
+      await new Promise<void>((resolve) => waitQueue.push(resolve));
+      if (!canStartRead()) return null;
+    }
+    activeReaddirs++;
+    try {
+      return await fn();
+    } finally {
+      activeReaddirs--;
+      wakeNextWaiter();
+    }
+  };
+
+  type IgnoreMode = "off" | "non-git" | "all";
   interface DirScanResult {
-    status: "scanned" | "error" | "dirs_limit" | "timed_out" | "stopped";
+    status: "scanned" | "eacces" | "error" | "dirs_limit" | "timed_out" | "stopped";
     localFiles: string[];
-    subdirs: Array<{ abs: string; rel: string }>;
+    subdirs: Array<{ abs: string; rel: string; ignoreMode: IgnoreMode }>;
+    activeRules: readonly GitignoreRule[];
   }
 
-  const scanDir = async (dir: string, relDir: string): Promise<DirScanResult> => {
+  const ignoreIoOpts = {
+    ignoreCache,
+    deadline,
+    runBoundedIo: runBoundedIgnoreIo,
+  };
+
+  let gitignoreRootPrefix = "";
+  let initialIgnoreMode: IgnoreMode = "off";
+  let initialIgnoreRules: readonly GitignoreRule[] = [];
+
+  const scanDir = async (
+    dir: string,
+    relDir: string,
+    inheritedRules: readonly GitignoreRule[],
+    ignoreMode: IgnoreMode,
+  ): Promise<DirScanResult> => {
     const readRes = await readDirBounded(dir);
     if (readRes.status !== "scanned") {
-      return { status: readRes.status, localFiles: [], subdirs: [] };
+      return { status: readRes.status, localFiles: [], subdirs: [], activeRules: inheritedRules };
     }
     if (filesTruncated) {
-      return { status: "stopped", localFiles: [], subdirs: [] };
+      return { status: "stopped", localFiles: [], subdirs: [], activeRules: inheritedRules };
     }
     const entries = readRes.entries;
-    entries.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
+
+    let activeRules = inheritedRules;
+    if (ignoreMode !== "off") {
+      const presentIgnoreFiles = new Set<string>();
+      for (const entry of entries) {
+        if (entry.name === ".git") ignoreMode = "all";
+        if (
+          (entry.isFile || entry.isSymbolicLink) &&
+          (entry.name === ".gitignore" || entry.name === ".ignore" || entry.name === ".rgignore")
+        ) {
+          presentIgnoreFiles.add(entry.name);
+        }
+      }
+      if (ignoreMode === "non-git") presentIgnoreFiles.delete(".gitignore");
+      if (presentIgnoreFiles.size > 0) {
+        const dirBase = gitignoreRootPrefix
+          ? relDir
+            ? `${gitignoreRootPrefix}/${relDir}`
+            : gitignoreRootPrefix
+          : relDir;
+        const localRules = await loadDirIgnoreRules(dir, dirBase, presentIgnoreFiles, ignoreIoOpts);
+        if (!canStartRead()) {
+          return { status: stoppedStatus(), localFiles: [], subdirs: [], activeRules };
+        }
+        if (localRules.length > 0) {
+          activeRules = [...inheritedRules, ...localRules];
+        }
+      }
+    }
 
     const localFiles: string[] = [];
-    const subdirs: Array<{ abs: string; rel: string }> = [];
+    const subdirs: DirScanResult["subdirs"] = [];
     const fsCtx = fastFsSecurityStorage.getStore();
     const denied = fsCtx?.deniedPaths;
     for (const entry of entries) {
       const name = entry.name;
       // Never follow symlinks inside fast workspace walks
-      if (entry.isSymbolicLink()) continue;
+      if (entry.isSymbolicLink) continue;
       if (!includeHidden && name.startsWith(".")) {
-        if (!(entry.isDirectory() && name === ".agents")) {
+        if (!(entry.isDirectory && name === ".agents")) {
           continue;
         }
       }
       const absEntry = path.join(dir, name);
-      if (denied && denied.length > 0 && isPathDenied(absEntry, denied)) {
+      if (denied && denied.length > 0 && isPathDenied(absEntry, denied, { workspace: fsCtx?.workspace })) {
         continue;
       }
       const relPosix = relDir ? `${relDir}/${name}` : name;
-      if (entry.isDirectory()) {
+      if (entry.isDirectory) {
         if (ignoreDirs.has(name)) continue;
-        subdirs.push({ abs: absEntry, rel: relPosix });
-      } else if (entry.isFile()) {
+        let childMode = ignoreMode;
+        if (
+          ignoreMode !== "off" &&
+          activeRules.length > 0 &&
+          isGitignored(relPosix, true, activeRules, gitignoreRootPrefix)
+        ) {
+          if (unignoreGitignoreDir?.(name, relPosix)) {
+            childMode = "off";
+          } else {
+            continue;
+          }
+        }
+        subdirs.push({ abs: path.join(dir, name), rel: relPosix, ignoreMode: childMode });
+      } else if (entry.isFile) {
+        if (
+          ignoreMode !== "off" &&
+          !(fileFilter && options.fileFilterOverridesIgnore) &&
+          activeRules.length > 0 &&
+          isGitignored(relPosix, false, activeRules, gitignoreRootPrefix)
+        ) {
+          continue;
+        }
         if (fileFilter && !fileFilter(relPosix)) continue;
         localFiles.push(relPosix);
       }
     }
-    return { status: "scanned", localFiles, subdirs };
+    return { status: "scanned", localFiles, subdirs, activeRules };
   };
 
   // Prefetch sibling directories concurrently in bounded batches while emitting
@@ -516,6 +890,8 @@ export async function walkFiles(
     dir: string,
     relDir: string,
     depth: number,
+    inheritedRules: readonly GitignoreRule[],
+    ignoreMode: IgnoreMode,
     prefetched?: Promise<DirScanResult>,
   ): Promise<boolean> {
     if (depth > maxDepth) return true;
@@ -527,7 +903,7 @@ export async function walkFiles(
         return false;
       }
     }
-    const res = await (prefetched ?? scanDir(dir, relDir));
+    const res = await (prefetched ?? scanDir(dir, relDir, inheritedRules, ignoreMode));
     if (res.status === "dirs_limit") {
       dirsTruncated = true;
       markTruncated();
@@ -540,6 +916,10 @@ export async function walkFiles(
     }
     if (res.status === "stopped") {
       return false;
+    }
+    if (res.status === "eacces") {
+      permissionDeniedCount++;
+      return true;
     }
     if (res.status === "error") {
       return true;
@@ -566,7 +946,9 @@ export async function walkFiles(
       const batchSize = computeBatchSize();
       const slice = res.subdirs.slice(i, i + batchSize);
       i += slice.length;
-      const prefetches = slice.map((sub) => scanDir(sub.abs, sub.rel));
+      const prefetches = slice.map((sub) =>
+        scanDir(sub.abs, sub.rel, res.activeRules, sub.ignoreMode),
+      );
       let completedInSlice = 0;
       try {
         for (let j = 0; j < slice.length; j++) {
@@ -575,6 +957,8 @@ export async function walkFiles(
             slice[j]!.abs,
             slice[j]!.rel,
             depth + 1,
+            res.activeRules,
+            slice[j]!.ignoreMode,
             prefetches[j],
           );
           if (!completed) return false;
@@ -595,7 +979,26 @@ export async function walkFiles(
   }
 
   try {
-    await visit(rootDir, "", 0);
+    if (respectGitignore) {
+      const ancestorCtx = await loadAncestorIgnoreContext(
+        resolvedRoot,
+        ignoreIoOpts,
+        ignoreBoundaryRoot,
+      );
+      if (!canStartRead()) {
+        return {
+          files,
+          truncated,
+          ...(timedOut ? { timedOut: true } : {}),
+          ...(dirsTruncated ? { dirsTruncated: true } : {}),
+          ...(permissionDeniedCount > 0 ? { permissionDeniedCount } : {}),
+        };
+      }
+      gitignoreRootPrefix = ancestorCtx.rootPrefix;
+      initialIgnoreMode = options.requireGitForGitignore && !ancestorCtx.inGitRepo ? "non-git" : "all";
+      initialIgnoreRules = ancestorCtx.rules;
+    }
+    await visit(resolvedRoot, "", 0, initialIgnoreRules, initialIgnoreMode);
   } finally {
     if (timeoutTimer) clearTimeout(timeoutTimer);
   }
@@ -604,5 +1007,6 @@ export async function walkFiles(
     truncated,
     ...(timedOut ? { timedOut: true } : {}),
     ...(dirsTruncated ? { dirsTruncated: true } : {}),
+    ...(permissionDeniedCount > 0 ? { permissionDeniedCount } : {}),
   };
 }

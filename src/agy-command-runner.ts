@@ -371,7 +371,7 @@ export async function executeRunCommand(
             delivered: false,
           });
         } else {
-          const cleanOut = redactSecrets(Buffer.concat(record.cleanChunks).toString("utf8"));
+          const cleanOut = redactSecrets(Buffer.concat(record.cleanChunks).toString("utf8"), "output");
           const finalOut = useCompact
             ? formatCompactedOutput(cleanOut, commandLine, record.exitCode)
             : cleanOut;
@@ -406,7 +406,7 @@ export async function executeRunCommand(
     if (record.status === "CANCELED") {
       return { text: "Tool execution was canceled", isError: true };
     }
-    const cleanOut = redactSecrets(Buffer.concat(record.cleanChunks).toString("utf8"));
+    const cleanOut = redactSecrets(Buffer.concat(record.cleanChunks).toString("utf8"), "output");
     const finalOut = useCompact
       ? formatCompactedOutput(cleanOut, commandLine, record.exitCode)
       : cleanOut;
@@ -438,7 +438,7 @@ export async function executeRunCommand(
   }
 
   const currentCleanBytes = Buffer.concat(record.cleanChunks);
-  const preview = redactSecrets(buildTailLogPreview(currentCleanBytes));
+  const preview = redactSecrets(buildTailLogPreview(currentCleanBytes), "output");
   let out =
     `Tool is running as a background task with task id: ${record.taskId}\n` +
     `Task logs are available at: ${record.logUri}`;
@@ -580,7 +580,7 @@ export async function executeManageTask(
     if (record.status === "DONE" && !record.fullResultDeliveredViaStatus) {
       record.fullResultDeliveredViaStatus = true;
       ctx.markNoticeDelivered(record.taskId);
-      const cleanOut = redactSecrets(Buffer.concat(record.cleanChunks).toString("utf8"));
+      const cleanOut = redactSecrets(Buffer.concat(record.cleanChunks).toString("utf8"), "output");
       const rawBody = formatCompletedCommandBody(record.exitCode, cleanOut);
       const truncatedBody = truncateAndPersistOutput(rawBody, record.stepOutputPath);
       return {
@@ -590,7 +590,7 @@ export async function executeManageTask(
     }
 
     const cleanBytes = Buffer.concat(record.cleanChunks);
-    const preview = redactSecrets(buildTailLogPreview(cleanBytes));
+    const preview = redactSecrets(buildTailLogPreview(cleanBytes), "output");
     let out =
       `Task: ${record.taskId}\n` +
       `Status: ${record.status}\n` +
