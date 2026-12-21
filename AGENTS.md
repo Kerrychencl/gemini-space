@@ -1,12 +1,14 @@
 # Repository Guide
 
-- **Build**: `pnpm build`
-- **Typecheck**: `pnpm typecheck`
-- **Test**: `pnpm test` (uses Node's built-in `node:sqlite` and `node:test`)
+- **Commands**: `pnpm typecheck` | `pnpm test` (`node:test` + `node:sqlite`) | `pnpm build` | `pnpm release:check` (full gate + `dist/` verification)
 - **Architecture**:
-  - `src/agy-tool-schemas.ts`, `src/agy-file-tools.ts`, `src/agy-command-runner.ts`, `src/agy-bridge.ts`: pure Node.js deterministic implementation of Antigravity (`agy`) tools (`read_file`, `write_file`, `edit_file`, `run_command`, `manage_task`) with per-`Mcp-Session-Id` isolation.
-  - `src/code-mode.ts`: async JavaScript batch execution (`execute`, `poll_execution`, `cancel_execution`).
-  - `src/skills.ts`: automatic `SKILL.md` discovery injected into MCP server `instructions`.
-  - `src/schema-clean.ts`: strips JSON Schema draft keywords rejected by Google Gemini Web Connectors.
-  - `src/oauth-provider.ts` & `src/oauth-store.ts`: single-user OAuth 2.1 with SQLite hashed token persistence and refresh-token rotation grace.
-  - `src/activity-web.ts`: owner-password protected `/web/` audit UI.
+  - `src/agy-tool-schemas.ts`, `src/agy-file-tools.ts`, `src/agy-command-runner.ts`, `src/agy-bridge.ts`: deterministic Node.js `agy` tools with per-`Mcp-Session-Id` isolation, 45s Smart Hold, `writesPaused` Kill Switch, and `power`/`standard`/`readonly` profiles + per-tool policies.
+  - `src/fast-tools.ts` & `src/agy-fast/`: vendored `agy-fast` v0.4.0 (`batch_search`, `apply_edits`, `read_slices`, `quick_outline`, `run_checks`) wrapped with `PathGuard`, shell sandbox, ReDoS guard, and 32 KiB inline budget.
+  - `src/security.ts` & `src/hitl-gate.ts`: glob `WriteFence` (`deniedPaths` > `allowedWriteGlobs`, case-insensitive on `win32`/`darwin`, Windows NTFS junction guard), context-aware line-preserving `redactSecrets` + runtime secret registry, and HITL approvals.
+  - `src/code-mode.ts` & `src/code-mode-worker.ts`: isolated worker batch execution (`execute`, `poll_execution`, `cancel_execution`).
+  - `src/diagnostics.ts` & `src/verification-cache.ts`: structured diagnostics and Git-fingerprint read-only verification cache.
+  - `src/browser-preview.ts` & `src/browser-egress-proxy.ts`: headless Chromium `preview_web` with SSRF egress proxy.
+  - `src/mcp-hub.ts`: opt-in `stdio` downstream MCP aggregator (`direct` / `catalog` routing).
+  - `src/oauth-provider.ts` & `src/oauth-store.ts`: OAuth 2.1 with SQLite hashed tokens, 2-min pairing codes, and refresh-token family revocation + grace window.
+  - `src/checkpoint-store.ts`, `src/snapshot-store.ts`, `src/activity-web.ts`: Git/SQLite checkpoints (with crash-interrupted `pending` detection), snapshots, and `/web/` governance UI.
+  - `src/skills.ts` & `src/schema-clean.ts`: `SKILL.md` auto-discovery and Gemini Web JSON Schema sanitizer.

@@ -201,9 +201,14 @@ export function matchesPathGlob(
     if (re.test(basename(canonicalTarget))) return true;
   }
 
-  // Test relative to workspace and any configured roots
+  // Test relative to workspace (both canonical and raw, e.g. macOS /var vs /private/var) and configured roots
   const candidateRoots: string[] = [];
-  if (options.workspace) candidateRoots.push(realpathBestEffort(expandHomePath(options.workspace)));
+  if (options.workspace) {
+    const rawWs = resolve(expandHomePath(options.workspace));
+    const realWs = realpathBestEffort(rawWs);
+    candidateRoots.push(realWs);
+    if (rawWs !== realWs) candidateRoots.push(rawWs);
+  }
   if (options.roots) {
     for (const r of options.roots) candidateRoots.push(r);
   }

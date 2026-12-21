@@ -6,6 +6,7 @@ import test from "node:test";
 import { executeEditFile } from "./agy-file-tools.js";
 import {
   containsRedactedMarker,
+  isCaseInsensitivePlatform,
   normalizeLockKey,
   redactSecrets,
   resolveSafePath,
@@ -118,12 +119,12 @@ test("redactSecrets masks high-confidence credentials and edit_file blocks [REDA
   }
 });
 
-test("normalizeLockKey normalizes case on Windows", () => {
+test("normalizeLockKey normalizes case on case-insensitive platforms (Windows and macOS)", () => {
   const base = mkdtempSync(join(tmpdir(), "devspace-lock-"));
   try {
     const a = normalizeLockKey(join(base, "File.txt"), base);
     const b = normalizeLockKey(join(base, "file.txt"), base);
-    if (process.platform === "win32") {
+    if (isCaseInsensitivePlatform()) {
       assert.equal(a, b);
     } else {
       assert.notEqual(a, b);
