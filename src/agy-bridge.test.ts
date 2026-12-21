@@ -687,10 +687,15 @@ test("deterministic agy 1.5.10 parity contracts: validation, read_file paginatio
   assert.match((killRes.content[0] as { text: string }).text, /cancelled\.$/);
 
   let childAlive = true;
-  try {
-    process.kill(childPid, 0);
-  } catch {
-    childAlive = false;
+  const killDeadline = Date.now() + 2_000;
+  while (Date.now() < killDeadline) {
+    try {
+      process.kill(childPid, 0);
+      await new Promise((r) => setTimeout(r, 25));
+    } catch {
+      childAlive = false;
+      break;
+    }
   }
   assert.equal(childAlive, false, "Descendant sleep process must be killed with the task");
 
