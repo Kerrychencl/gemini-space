@@ -9,8 +9,16 @@ import {
   withValidationExample,
   type CorruptedItem,
 } from "../utils/arg-validation.js";
-import { MCP_CALL_BUDGET_SEC, runShellCommandAsync } from "../utils/exec-utils.js";
+import { hydrateErrorContext } from "../utils/error-hydrate.js";
 import {
+  MCP_CALL_BUDGET_SEC,
+  buildNonInteractiveCheckEnv,
+  detectWatchModeHint,
+  detectWindowsCmdSingleQuoteHint,
+  runShellCommandAsync,
+} from "../utils/exec-utils.js";
+import {
+  NonUtf8FileError,
   detectUtf16Bom,
   hasUtf8Bom,
   isLikelyBinary,
@@ -29,7 +37,10 @@ import {
   truncateHeadTailWithByteNotice,
   truncateWithByteNotice,
 } from "../utils/output-filter.js";
+import { formatDidYouMeanSuffix, isEnoentError } from "../utils/path-suggest.js";
 import { reserveSpill } from "../utils/spill.js";
+import { invalidateCachesAfterWrite } from "../utils/workspace-cache.js";
+import { extractSymbols } from "./outliners/index.js";
 
 export interface EditHunk {
   target: string;
@@ -85,7 +96,67 @@ interface PlannedWrite {
   created: boolean;
   isNoOp: boolean;
   shiftedHunks?: string[];
+  touchedSymbols?: string[];
   diffText?: string;
+}
+
+const MAX_SYMBOL_SUMMARY_BYTES = 256 * 1024;
+const MAX_TOUCHED_SYMBOLS = 6;
+
+function collectTouchedSymbolsForHunks(
+  absPath: string,
+  normalizedText: string,
+  spans: readonly MatchSpan[],
+): string[] | undefined {
+  if (spans.length === 0 || normalizedText.length > MAX_SYMBOL_SUMMARY_BYTES) return undefined;
+  try {
+    const symbols = extractSymbols(absPath, normalizedText);
+    if (symbols.length === 0) return undefined;
+    const lineStarts = computeLineStarts(normalizedText);
+    const editedRanges = spans.map((sp) => {
+      const startLine = offsetToLine(lineStarts, sp.start);
+      const endOffset = sp.end > sp.start ? sp.end - 1 : sp.start;
+      const endLine = offsetToLine(lineStarts, endOffset);
+      return [startLine, endLine] as const;
+    });
+    const matched: string[] = [];
+    const seen = new Set<string>();
+    for (const sym of symbols) {
+      const overlaps = editedRanges.some(
+        ([sLine, eLine]) => sym.startLine <= eLine && sym.endLine >= sLine,
+      );
+      if (!overlaps) continue;
+      const label = sym.name.trim();
+      if (!label || seen.has(label)) continue;
+      seen.add(label);
+      matched.push(label);
+      if (matched.length >= MAX_TOUCHED_SYMBOLS) break;
+    }
+    return matched.length > 0 ? matched : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function collectTopSymbolsForCreate(absPath: string, content: string): string[] | undefined {
+  if (!content || content.length > MAX_SYMBOL_SUMMARY_BYTES) return undefined;
+  try {
+    const symbols = extractSymbols(absPath, content);
+    if (symbols.length === 0) return undefined;
+    const names: string[] = [];
+    const seen = new Set<string>();
+    for (const sym of symbols) {
+      if (sym.depth > 0) continue;
+      const label = sym.name.trim();
+      if (!label || seen.has(label)) continue;
+      seen.add(label);
+      names.push(label);
+      if (names.length >= MAX_TOUCHED_SYMBOLS) break;
+    }
+    return names.length > 0 ? names : undefined;
+  } catch {
+    return undefined;
+  }
 }
 
 function computeLineStarts(text: string): number[] {
@@ -1371,6 +1442,19 @@ async function commitPlannedWrites(plans: PlannedWrite[]): Promise<void> {
       }
     }
     await writePlannedFiles(plans);
+    const affectedPaths: string[] = [];
+    let createdAny = false;
+    for (const plan of plans) {
+      if (plan.isNoOp) continue;
+      affectedPaths.push(plan.absPath);
+      if (plan.writeTargetPath !== plan.absPath) {
+        affectedPaths.push(plan.writeTargetPath);
+      }
+      if (plan.created) createdAny = true;
+    }
+    if (affectedPaths.length > 0) {
+      invalidateCachesAfterWrite(affectedPaths, createdAny);
+    }
   } finally {
     release();
   }
@@ -1565,6 +1649,9 @@ function normalizeEditHunk(
     ok: true,
     hunk: {
       ...(rawHunk as unknown as EditHunk),
+      ...(rawHunk.startLine === null ? { startLine: undefined } : {}),
+      ...(rawHunk.endLine === null ? { endLine: undefined } : {}),
+      ...(rawHunk.replaceAll === null ? { replaceAll: undefined } : {}),
       target: (targetRes as { ok: true; value: unknown }).value as string,
       replacement: (replacementRes as { ok: true; value: unknown }).value as string,
     },
@@ -1671,12 +1758,22 @@ function formatBestEffortPartialResult(params: {
   partialHeader: string;
   errors: string[];
   summaryLines: string[];
+  appliedPaths?: string[];
   noOpCount: number;
   dryRun: boolean;
   verifySkipped: boolean;
   maxBytes: number;
 }): string {
-  const { partialHeader, errors, summaryLines, noOpCount, dryRun, verifySkipped, maxBytes } = params;
+  const {
+    partialHeader,
+    errors,
+    summaryLines,
+    appliedPaths = [],
+    noOpCount,
+    dryRun,
+    verifySkipped,
+    maxBytes,
+  } = params;
   const failedHeading = dryRun
     ? "Failed (correct these files and retry the full dry run):"
     : "Failed (retry all intended edits for these failed files; skip applied files):";
@@ -1750,6 +1847,29 @@ function formatBestEffortPartialResult(params: {
         omitted > 0
           ? `${appliedPrefix}${keptLines.join("\n")}\n... (+${omitted} more applied file(s) omitted; total ${totalPhrase})`
           : `${appliedPrefix}${keptLines.join("\n")}`;
+    } else if (appliedPaths.length > 0) {
+      // Compact comma-separated fallback preserves applied file names even under tight byte budgets
+      const compactPrefix = dryRun
+        ? "Applied paths (valid): "
+        : "Applied paths (skip on retry): ";
+      const keptPaths: string[] = [];
+      let pathBytes = Buffer.byteLength(compactPrefix, "utf8");
+      for (let i = 0; i < appliedPaths.length; i++) {
+        const p = appliedPaths[i]!;
+        const rem = appliedPaths.length - (i + 1);
+        const suffix = rem > 0 ? ` (+${rem} more)` : "";
+        const piece = keptPaths.length > 0 ? `, ${p}` : p;
+        const pieceBytes = Buffer.byteLength(piece, "utf8");
+        if (pathBytes + pieceBytes + Buffer.byteLength(suffix, "utf8") > remainingForApplied) {
+          break;
+        }
+        keptPaths.push(p);
+        pathBytes += pieceBytes;
+      }
+      if (keptPaths.length > 0) {
+        const rem = appliedPaths.length - keptPaths.length;
+        appliedSection = `${compactPrefix}${keptPaths.join(", ")}${rem > 0 ? ` (+${rem} more)` : ""}`;
+      }
     }
   }
 
@@ -2267,7 +2387,14 @@ export async function runApplyEdits(
     }
     let normalizedHunks: EditHunk[] | undefined;
     const hunkAliasErrors: Array<{ hunkIndex: number; message: string }> = [];
-    if (rawEntry.hunks !== undefined) {
+    const normalizedCreate = rawEntry.create === null ? undefined : rawEntry.create;
+    const normalizedOverwrite = rawEntry.overwrite === null ? undefined : rawEntry.overwrite;
+    // OpenAI strict-schema hosts (Codex / Pi) emit `hunks: null` when choosing the `create` branch.
+    // Ignore `hunks: null` only when a string `create` payload is present; keep the corrupted_literal
+    // guard intact when `hunks: null` arrives without `create`.
+    const ignoreStrictNullHunks =
+      rawEntry.hunks === null && typeof normalizedCreate === "string";
+    if (rawEntry.hunks !== undefined && !ignoreStrictNullHunks) {
       const parsedHunks = parseMaybeJsonArray(rawEntry.hunks);
       if (!parsedHunks.ok) {
         corruptedItems.push({
@@ -2302,11 +2429,19 @@ export async function runApplyEdits(
       if (hunkCorrupted) continue;
       normalizedHunks = resolvedHunks;
     }
+    // OpenAI strict-schema hosts may fill unused `create` with `""` alongside non-empty `hunks`.
+    const effectiveCreate =
+      normalizedCreate === "" &&
+      Array.isArray(normalizedHunks) &&
+      normalizedHunks.length > 0 &&
+      normalizedOverwrite !== true
+        ? undefined
+        : normalizedCreate;
     normalizedEdits.push({
       path: rawEntry.path as string,
       hunks: normalizedHunks,
-      create: rawEntry.create as string | undefined,
-      overwrite: rawEntry.overwrite as boolean | undefined,
+      create: effectiveCreate as string | undefined,
+      overwrite: normalizedOverwrite as boolean | undefined,
       ...(hunkAliasErrors.length > 0 ? { hunkAliasErrors } : {}),
     });
   }
@@ -2316,13 +2451,14 @@ export async function runApplyEdits(
 
   // Validate optional verify spec up front before touching any files on disk
   let validatedVerify: VerifySpec | null = null;
-  if (input.verify !== undefined) {
-    if (typeof input.verify === "string") {
-      if (input.verify.trim()) {
-        validatedVerify = { command: input.verify };
+  const rawVerify = (input.verify as unknown) === null ? undefined : input.verify;
+  if (rawVerify !== undefined) {
+    if (typeof rawVerify === "string") {
+      if (rawVerify.trim()) {
+        validatedVerify = { command: rawVerify };
       }
-    } else if (isPlainObject(input.verify)) {
-      const cmd = input.verify.command;
+    } else if (isPlainObject(rawVerify)) {
+      const cmd = rawVerify.command;
       if (typeof cmd !== "string" || !cmd.trim()) {
         return {
           text: withValidationExample(
@@ -2332,7 +2468,8 @@ export async function runApplyEdits(
           isError: true,
         };
       }
-      if (input.verify.cwd !== undefined && typeof input.verify.cwd !== "string") {
+      const rawVerifyCwd = rawVerify.cwd === null ? undefined : rawVerify.cwd;
+      if (rawVerifyCwd !== undefined && typeof rawVerifyCwd !== "string") {
         return {
           text: withValidationExample(
             "Validation failed (0 files modified):\n- 'verify.cwd' must be a string.",
@@ -2341,7 +2478,8 @@ export async function runApplyEdits(
           isError: true,
         };
       }
-      const rawSpecTimeout = input.verify.timeoutSec as unknown;
+      const rawSpecTimeout: unknown =
+        rawVerify.timeoutSec === null ? undefined : rawVerify.timeoutSec;
       const parsedSpecTimeout =
         (typeof rawSpecTimeout === "number" ||
           (typeof rawSpecTimeout === "string" && rawSpecTimeout.trim() !== ""))
@@ -2349,7 +2487,7 @@ export async function runApplyEdits(
           : undefined;
       validatedVerify = {
         command: cmd,
-        cwd: input.verify.cwd,
+        cwd: rawVerifyCwd,
         timeoutSec:
           parsedSpecTimeout !== undefined && Number.isFinite(parsedSpecTimeout)
             ? parsedSpecTimeout
@@ -2366,7 +2504,8 @@ export async function runApplyEdits(
     }
   }
 
-  if (input.diff !== undefined && typeof input.diff !== "boolean") {
+  const rawDiff = (input.diff as unknown) === null ? undefined : input.diff;
+  if (rawDiff !== undefined && typeof rawDiff !== "boolean") {
     return {
       text: withValidationExample(
         "Validation failed (0 files modified):\n- 'diff' must be a boolean.",
@@ -2375,7 +2514,7 @@ export async function runApplyEdits(
       isError: true,
     };
   }
-  const includeDiff = input.diff === true;
+  const includeDiff = rawDiff === true;
 
   const baseCwd = resolvePath(input.cwd || process.cwd());
   const allowOutsideCwd = isOutsideCwdWriteAllowed();
@@ -2605,6 +2744,7 @@ export async function runApplyEdits(
           : item.create;
       const createBody = item.create.startsWith("\uFEFF") ? item.create.slice(1) : item.create;
       const newLines = countLines(createBody);
+      const touchedSymbols = collectTopSymbolsForCreate(item.absPath, createBody);
       const diffText = includeDiff
         ? buildCompactDiffForCreate(
             item.relPath,
@@ -2626,6 +2766,7 @@ export async function runApplyEdits(
         lineDelta: newLines - oldLines,
         created: !exists,
         isNoOp: false,
+        ...(touchedSymbols ? { touchedSymbols } : {}),
         diffText,
       });
       continue;
@@ -2636,9 +2777,20 @@ export async function runApplyEdits(
     try {
       fileData = await readTextFile(item.writeTargetPath);
     } catch (err) {
-      errors.push(
-        `${item.relPath}: ${err instanceof Error ? err.message : String(err)}`,
-      );
+      if (err instanceof NonUtf8FileError) {
+        errors.push(
+          err.detectedEncoding === "gb18030"
+            ? `${item.relPath}: File is not valid UTF-8 (detected gb18030 / legacy encoding); refusing to modify to prevent silent encoding corruption (convert to UTF-8 first or rewrite the whole file with create + overwrite: true)`
+            : `${item.relPath}: file is not valid UTF-8 (hunk edits would corrupt non-UTF-8 bytes; convert to UTF-8 first or rewrite the whole file with create + overwrite: true)`,
+        );
+      } else {
+        const hint = isEnoentError(err)
+          ? await formatDidYouMeanSuffix(item.absPath, baseCwd)
+          : "";
+        errors.push(
+          `${item.relPath}: ${err instanceof Error ? err.message : String(err)}${hint}`,
+        );
+      }
       continue;
     }
     if (!isUtf8(fileData.rawBuffer)) {
@@ -2690,6 +2842,10 @@ export async function runApplyEdits(
           )
         : undefined;
 
+    const touchedSymbols = !isNoOp
+      ? collectTouchedSymbolsForHunks(item.absPath, normalizedOriginal, planned.spans)
+      : undefined;
+
     plans.push({
       absPath: item.absPath,
       writeTargetPath: item.writeTargetPath,
@@ -2703,6 +2859,7 @@ export async function runApplyEdits(
       created: false,
       isNoOp,
       ...(planned.shiftedHunks.length > 0 ? { shiftedHunks: planned.shiftedHunks } : {}),
+      ...(touchedSymbols ? { touchedSymbols } : {}),
       diffText,
     });
   }
@@ -2763,7 +2920,11 @@ export async function runApplyEdits(
     const action = p.created
       ? "created"
       : `updated (${p.hunkCount} match${p.hunkCount === 1 ? "" : "es"}${shiftedNote})`;
-    return `- ${p.relPath}: ${action}, lines ${deltaStr}`;
+    const symNote =
+      p.touchedSymbols && p.touchedSymbols.length > 0
+        ? `; touched: ${p.touchedSymbols.join(", ")}`
+        : "";
+    return `- ${p.relPath}: ${action}, lines ${deltaStr}${symNote}`;
   });
   const noOpCount = plans.filter((p) => p.isNoOp).length;
   const writtenCount = plans.length - noOpCount;
@@ -2780,6 +2941,7 @@ export async function runApplyEdits(
         partialHeader,
         errors,
         summaryLines,
+        appliedPaths: plans.map((p) => p.relPath),
         noOpCount,
         dryRun: Boolean(input.dryRun),
         verifySkipped: Boolean(!input.dryRun && validatedVerify),
@@ -2815,9 +2977,11 @@ export async function runApplyEdits(
       ? Math.max(300, Math.min(24_000, Math.trunc(rawMaxVerifyChars)))
       : 4000;
 
+    const verifyEnv = buildNonInteractiveCheckEnv();
     const res = await runShellCommandAsync(verifySpec.command, {
       cwd: verifyCwd,
       timeoutMs,
+      env: verifyEnv,
     });
 
     const status = res.timedOut
@@ -2828,7 +2992,7 @@ export async function runApplyEdits(
           ? "PASS"
           : `FAIL (${formatExitFailureLabel(res.exitCode, res.signal)})`;
     const verifyPrefix = `\n\nVerify [${status} in ${res.durationMs}ms] \`${verifySpec.command}\`:\n`;
-    const preparedVerify = prepareCompactCommandOutput({
+    const rawPreparedVerify = prepareCompactCommandOutput({
       stdout: res.stdout,
       stderr: res.stderr,
       exitCode: res.exitCode,
@@ -2836,6 +3000,19 @@ export async function runApplyEdits(
       timedOut: res.timedOut,
       error: res.error,
     });
+    const watchHint = res.timedOut ? detectWatchModeHint(verifySpec.command) : null;
+    const sqHint =
+      !res.error && !res.timedOut && res.exitCode !== 0
+        ? detectWindowsCmdSingleQuoteHint(verifySpec.command, res.exitCode, process.platform, {
+            cwd: verifyCwd,
+            env: verifyEnv,
+          })
+        : null;
+    const hints = [watchHint, sqHint].filter(Boolean);
+    const preparedVerify =
+      hints.length > 0
+        ? { ...rawPreparedVerify, bodyText: `${rawPreparedVerify.bodyText}\n${hints.join("\n")}` }
+        : rawPreparedVerify;
 
     // Surface verify failures on the very first line so models skimming the
     // header never miss a broken post-edit check.
@@ -2866,7 +3043,12 @@ export async function runApplyEdits(
       bodyCharLimit: number,
       bodyByteLimit: number,
       totalByteLimit: number,
-    ): { text: string; appliedSection: string; verifyTruncated: boolean } => {
+    ): {
+      text: string;
+      appliedSection: string;
+      verifyBody: string;
+      verifyTruncated: boolean;
+    } => {
       let targetChars = Math.min(bodyCharLimit, bodyByteLimit);
       let rendered = renderPreparedCompactCommandOutput(
         preparedVerify,
@@ -2904,11 +3086,12 @@ export async function runApplyEdits(
       );
       const combined = `${appliedSection}${verifySection}`;
       if (Buffer.byteLength(combined, "utf8") <= totalByteLimit) {
-        return { text: combined, appliedSection, verifyTruncated };
+        return { text: combined, appliedSection, verifyBody: formatted, verifyTruncated };
       }
       return {
         text: truncateWithByteNotice(combined, totalByteLimit),
         appliedSection,
+        verifyBody: formatted,
         verifyTruncated: true,
       };
     };
@@ -2920,6 +3103,7 @@ export async function runApplyEdits(
     );
     let finalText = initialVerify.text;
     let appliedSection = initialVerify.appliedSection;
+    let verifyBody = initialVerify.verifyBody;
     let spillFooter = "";
 
     if (initialVerify.verifyTruncated) {
@@ -2957,6 +3141,27 @@ export async function runApplyEdits(
             finalText = reduced.text;
             spillFooter = footer;
             appliedSection = reduced.appliedSection;
+            verifyBody = reduced.verifyBody;
+          }
+        }
+      }
+    }
+
+    // Inline ±2-line source hydration on verify failure when leftover budget allows (never evicts diagnostics)
+    if (status.startsWith("FAIL")) {
+      const spillBytes = Buffer.byteLength(spillFooter, "utf8");
+      const leftoverBytes =
+        DEFAULT_INLINE_MAX_BYTES - Buffer.byteLength(finalText, "utf8") - spillBytes - 2;
+      if (leftoverBytes >= 140) {
+        const hydrated = hydrateErrorContext(verifyBody, {
+          cwd: verifyCwd,
+          maxExtraChars: Math.min(1200, leftoverBytes),
+          maxExtraBytes: leftoverBytes,
+        });
+        if (hydrated) {
+          const candidate = `${finalText}\n\n${hydrated}`;
+          if (Buffer.byteLength(candidate, "utf8") + spillBytes <= DEFAULT_INLINE_MAX_BYTES) {
+            finalText = candidate;
           }
         }
       }

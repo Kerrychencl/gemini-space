@@ -510,7 +510,7 @@ export class McpHubManager {
     try {
       await this.ensureConnected(entry);
     } catch (err) {
-      const msg = redactSecrets(err instanceof Error ? err.message : String(err));
+      const msg = redactSecrets(err instanceof Error ? err.message : String(err), "output");
       return {
         content: [{ type: "text", text: `Failed to connect to MCP Hub server "${serverId}": ${msg}` }],
         isError: true,
@@ -552,7 +552,7 @@ export class McpHubManager {
       }
       return this.formatAndBudgetBlocks(blocks, Boolean(rawRes.isError));
     } catch (err) {
-      const msg = redactSecrets(err instanceof Error ? err.message : String(err));
+      const msg = redactSecrets(err instanceof Error ? err.message : String(err), "output");
       return {
         content: [{ type: "text", text: `MCP Hub tool "${serverId}/${toolName}" failed: ${msg}` }],
         isError: true,
@@ -571,7 +571,7 @@ export class McpHubManager {
       }
 
       if (block.type === "text") {
-        const redacted = redactSecrets(block.text);
+        const redacted = redactSecrets(block.text, "output");
         const blockNotice = `\n... [truncated: exceeded maxBlockBytes (${this.maxBlockBytes} B)]`;
         const perBlock = truncateUtf8ByBytes(redacted, this.maxBlockBytes, blockNotice);
 

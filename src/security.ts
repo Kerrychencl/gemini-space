@@ -1,8 +1,10 @@
 import { lstatSync, readlinkSync, realpathSync } from "node:fs";
-import { basename, dirname, isAbsolute, join, normalize, relative, resolve, sep, win32 as win32Path } from "node:path";
+import { basename, dirname, extname, isAbsolute, join, normalize, relative, resolve, sep, win32 as win32Path } from "node:path";
 import { fileURLToPath } from "node:url";
 import { AgyToolExecutionError } from "./agy-tool-schemas.js";
 import { expandHomePath } from "./path-utils.js";
+
+export type RedactContext = "source" | "config" | "output";
 
 export interface WindowsReparseInspectResult {
   isReparsePoint: boolean;
@@ -17,6 +19,8 @@ export interface PathGuardPolicy {
   allowedRoots?: readonly string[];
   readOnlyAllowedRoots?: readonly string[];
   deniedPaths?: readonly string[];
+  allowedWriteGlobs?: readonly string[];
+  writeFenceLayers?: readonly (readonly string[])[];
   windowsReparseInspector?: WindowsReparseInspector;
 }
 
@@ -47,14 +51,22 @@ export function stripExtendedPathPrefix(inputPath: string): string {
   return inputPath;
 }
 
-function normalizeForComparison(inputPath: string): string {
-  const cleaned = normalize(stripExtendedPathPrefix(inputPath));
-  return process.platform === "win32" ? cleaned.toLowerCase() : cleaned;
+export function isCaseInsensitivePlatform(platform: NodeJS.Platform = process.platform): boolean {
+  return platform === "win32" || platform === "darwin";
 }
 
-export function isPathInsideRoot(canonicalRoot: string, canonicalTarget: string): boolean {
-  const rootCmp = normalizeForComparison(canonicalRoot);
-  const targetCmp = normalizeForComparison(canonicalTarget);
+function normalizeForComparison(inputPath: string, platform: NodeJS.Platform = process.platform): string {
+  const cleaned = normalize(stripExtendedPathPrefix(inputPath));
+  return isCaseInsensitivePlatform(platform) ? cleaned.toLowerCase() : cleaned;
+}
+
+export function isPathInsideRoot(
+  canonicalRoot: string,
+  canonicalTarget: string,
+  platform: NodeJS.Platform = process.platform,
+): boolean {
+  const rootCmp = normalizeForComparison(canonicalRoot, platform);
+  const targetCmp = normalizeForComparison(canonicalTarget, platform);
   const rel = relative(rootCmp, targetCmp);
   return rel === "" || (rel !== ".." && !rel.startsWith(`..${sep}`) && !isAbsolute(rel));
 }
@@ -127,9 +139,105 @@ function parseInputPath(rawPath: string, workspace: string, allowRelative: boole
   return rawPath;
 }
 
-function matchesDeniedPattern(canonicalTarget: string, deniedPatterns: readonly string[]): string | null {
+export function isGlobPattern(pattern: string): boolean {
+  return /[*?]/.test(pattern);
+}
+
+function toPosixNormalized(p: string): string {
+  return p.replace(/\\/g, "/");
+}
+
+/**
+ * Compiles a path glob to a linear-time RegExp where `*` never crosses `/`
+ * and `**` crosses directory boundaries.
+ */
+export function globPatternToRegExp(rawGlob: string, caseInsensitive: boolean): RegExp {
+  let glob = toPosixNormalized(rawGlob.trim()).replace(/^\.\//, "");
+  while (glob.endsWith("/") && glob.length > 1) {
+    glob = glob.slice(0, -1);
+  }
+  let out = "^";
+  for (let i = 0; i < glob.length; i++) {
+    const ch = glob[i]!;
+    if (ch === "*") {
+      if (glob[i + 1] === "*") {
+        // Consume any extra consecutive stars
+        while (glob[i + 1] === "*") i++;
+        if (glob[i + 1] === "/") {
+          out += "(?:.*/)?";
+          i++;
+        } else {
+          out += ".*";
+        }
+      } else {
+        out += "[^/]*";
+      }
+    } else if (ch === "?") {
+      out += "[^/]";
+    } else if (/[.+^${}()|[\]\\]/.test(ch)) {
+      out += `\\${ch}`;
+    } else {
+      out += ch;
+    }
+  }
+  out += "$";
+  return new RegExp(out, caseInsensitive ? "i" : "");
+}
+
+export function matchesPathGlob(
+  canonicalTarget: string,
+  rawPattern: string,
+  options: { workspace?: string; roots?: readonly string[]; platform?: NodeJS.Platform } = {},
+): boolean {
+  const pattern = rawPattern.trim();
+  if (!pattern) return false;
+  const platform = options.platform ?? process.platform;
+  const caseInsensitive = isCaseInsensitivePlatform(platform);
+  const normPattern = toPosixNormalized(pattern).replace(/^\.\//, "");
+  const re = globPatternToRegExp(normPattern, caseInsensitive);
+
+  // Basename-only glob (e.g. "*.pem", "*.lock") matches file basename anywhere
+  if (!normPattern.includes("/")) {
+    if (re.test(basename(canonicalTarget))) return true;
+  }
+
+  // Test relative to workspace and any configured roots
+  const candidateRoots: string[] = [];
+  if (options.workspace) candidateRoots.push(realpathBestEffort(expandHomePath(options.workspace)));
+  if (options.roots) {
+    for (const r of options.roots) candidateRoots.push(r);
+  }
+  for (const root of candidateRoots) {
+    if (isPathInsideRootCrossPlatform(root, canonicalTarget, platform)) {
+      const rel = platform === "win32" && (isWin32StylePath(root) || isWin32StylePath(canonicalTarget))
+        ? win32Path.relative(stripWinExtendedPrefix(root), stripWinExtendedPrefix(canonicalTarget))
+        : relative(root, canonicalTarget);
+      const relPosix = toPosixNormalized(rel);
+      if (relPosix && !relPosix.startsWith("..") && re.test(relPosix)) {
+        return true;
+      }
+    }
+  }
+
+  // Also test full canonical POSIX path (supports absolute globs and "**/" patterns)
+  const targetPosix = toPosixNormalized(stripWinExtendedPrefix(canonicalTarget));
+  if (re.test(targetPosix)) return true;
+  // For patterns without leading slash (like ".github/**"), match against normalized relative-style suffix only when no workspace was given
+  if (candidateRoots.length === 0 && normPattern.startsWith("**/")) {
+    return re.test(targetPosix);
+  }
+  return false;
+}
+
+function matchesDeniedPattern(
+  canonicalTarget: string,
+  deniedPatterns: readonly string[],
+  options: { workspace?: string; platform?: NodeJS.Platform } = {},
+): string | null {
+  const platform = options.platform ?? process.platform;
+  const caseInsensitive = isCaseInsensitivePlatform(platform);
   const base = basename(canonicalTarget);
-  const baseCmp = process.platform === "win32" ? base.toLowerCase() : base;
+  const baseCmp = caseInsensitive ? base.toLowerCase() : base;
 
   for (const rawPattern of deniedPatterns) {
     const pattern = rawPattern.trim();
@@ -147,9 +255,19 @@ function matchesDeniedPattern(canonicalTarget: string, deniedPatterns: readonly 
       continue;
     }
 
+    if (isGlobPattern(pattern)) {
+      if (matchesPathGlob(canonicalTarget, pattern, { workspace: options.workspace, platform })) {
+        return pattern;
+      }
+      continue;
+    }
+
     const expanded = expandHomePath(pattern);
-    const canonicalDenied = resolveCanonicalPath(expanded);
-    if (isPathInsideRoot(canonicalDenied, canonicalTarget)) {
+    const resolvedPattern = !isAbsolute(expanded) && options.workspace
+      ? resolve(options.workspace, expanded)
+      : expanded;
+    const canonicalDenied = resolveCanonicalPath(resolvedPattern);
+    if (isPathInsideRootCrossPlatform(canonicalDenied, canonicalTarget, platform)) {
       return pattern;
     }
   }
@@ -157,8 +275,12 @@ function matchesDeniedPattern(canonicalTarget: string, deniedPatterns: readonly 
   return null;
 }
 
-export function isPathDenied(canonicalTarget: string, deniedPatterns: readonly string[]): boolean {
-  return matchesDeniedPattern(canonicalTarget, deniedPatterns) !== null;
+export function isPathDenied(
+  canonicalTarget: string,
+  deniedPatterns: readonly string[],
+  options: { workspace?: string; platform?: NodeJS.Platform } = {},
+): boolean {
+  return matchesDeniedPattern(canonicalTarget, deniedPatterns, options) !== null;
 }
 
 function stripWinExtendedPrefix(inputPath: string): string {
@@ -193,7 +315,7 @@ function isPathInsideRootCrossPlatform(
     const rel = relative(rootCmp, targetCmp);
     return rel === "" || (rel !== ".." && !rel.startsWith(`..${sep}`) && !isAbsolute(rel));
   }
-  return isPathInsideRoot(canonicalRoot, canonicalTarget);
+  return isPathInsideRoot(canonicalRoot, canonicalTarget, platform);
 }
 
 /**
@@ -330,7 +452,10 @@ export function resolveSafePath(
   const parsed = parseInputPath(rawPath, policy.workspace, Boolean(options.allowRelative));
   const canonicalTarget = resolveCanonicalPath(parsed);
 
-  const deniedMatch = matchesDeniedPattern(canonicalTarget, policy.deniedPaths ?? []);
+  const deniedMatch = matchesDeniedPattern(canonicalTarget, policy.deniedPaths ?? [], {
+    workspace: policy.workspace,
+    platform: effectivePlatform,
+  });
   if (deniedMatch !== null) {
     throw new AgyToolExecutionError(
       `security: access denied for path "${rawPath}" (matched denied rule "${deniedMatch}")`,
@@ -361,6 +486,32 @@ export function resolveSafePath(
     deniedPaths: policy.deniedPaths,
   });
 
+  if (!options.readOnly) {
+    const layers: Array<readonly string[]> = [];
+    if (policy.allowedWriteGlobs && policy.allowedWriteGlobs.length > 0) {
+      layers.push(policy.allowedWriteGlobs);
+    }
+    if (policy.writeFenceLayers) {
+      for (const layer of policy.writeFenceLayers) {
+        if (layer.length > 0) layers.push(layer);
+      }
+    }
+    for (const layer of layers) {
+      const matched = layer.some((glob) =>
+        matchesPathGlob(canonicalTarget, glob, {
+          workspace: policy.workspace,
+          roots: canonicalRoots,
+          platform: effectivePlatform,
+        }),
+      );
+      if (!matched) {
+        throw new AgyToolExecutionError(
+          `security: write denied for path "${rawPath}" (outside allowedWriteGlobs: ${layer.join(", ")})`,
+        );
+      }
+    }
+  }
+
   return canonicalTarget;
 }
 
@@ -377,11 +528,89 @@ export function normalizeLockKey(rawPath: string, workspace: string): string {
   }
 }
 
-const SECRET_PATTERNS: ReadonlyArray<{ type: string; regex: RegExp; replace: (match: string, ...groups: string[]) => string }> = [
+const MAX_RUNTIME_SECRETS = 64;
+const MIN_RUNTIME_SECRET_LENGTH = 12;
+const runtimeSecrets = new Set<string>();
+let runtimeSecretVersion = 0;
+
+/**
+ * Registers an exact runtime secret (e.g. ownerToken, API key) for deterministic scrubbing.
+ */
+export function registerRuntimeSecret(secret: string | undefined | null): void {
+  const value = typeof secret === "string" ? secret.trim() : "";
+  if (value.length < MIN_RUNTIME_SECRET_LENGTH) return;
+  if (runtimeSecrets.has(value)) return;
+  if (runtimeSecrets.size >= MAX_RUNTIME_SECRETS) {
+    const oldest = runtimeSecrets.values().next().value;
+    if (oldest !== undefined) runtimeSecrets.delete(oldest);
+  }
+  runtimeSecrets.add(value);
+  runtimeSecretVersion += 1;
+}
+
+export function unregisterRuntimeSecret(secret: string): void {
+  if (runtimeSecrets.delete(secret.trim())) {
+    runtimeSecretVersion += 1;
+  }
+}
+
+export function clearRuntimeSecrets(): void {
+  if (runtimeSecrets.size > 0) {
+    runtimeSecrets.clear();
+    runtimeSecretVersion += 1;
+  }
+}
+
+export function getRuntimeSecretVersion(): number {
+  return runtimeSecretVersion;
+}
+
+const CONFIG_FILE_EXTENSIONS = new Set([
+  ".env",
+  ".yaml",
+  ".yml",
+  ".toml",
+  ".ini",
+  ".conf",
+  ".cfg",
+  ".properties",
+  ".json",
+  ".jsonc",
+  ".dotenv",
+]);
+
+export function detectRedactContextForPath(filePath: string): RedactContext {
+  const base = basename(filePath).toLowerCase();
+  if (base === ".env" || base.startsWith(".env.")) return "config";
+  const ext = extname(base);
+  return CONFIG_FILE_EXTENSIONS.has(ext) ? "config" : "source";
+}
+
+/**
+ * Replaces a matched secret while strictly preserving newline count (and any
+ * leading `123: ` line-number prefixes on subsequent lines) so line numbers
+ * never drift after redaction.
+ */
+function preserveLineCountReplacement(match: string, placeholder: string): string {
+  if (!match.includes("\n")) return placeholder;
+  return match
+    .split("\n")
+    .map((line, idx) => {
+      const hasCr = line.endsWith("\r");
+      const clean = hasCr ? line.slice(0, -1) : line;
+      const cr = hasCr ? "\r" : "";
+      if (idx === 0) return `${placeholder}${cr}`;
+      const numPrefix = /^(\s*\d+:\s)/.exec(clean);
+      return numPrefix ? `${numPrefix[1]}${placeholder}${cr}` : `${placeholder}${cr}`;
+    })
+    .join("\n");
+}
+
+const BASE_SECRET_PATTERNS: ReadonlyArray<{ type: string; regex: RegExp; replace: (match: string, ...groups: string[]) => string }> = [
   {
     type: "PRIVATE_KEY",
     regex: /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----/g,
-    replace: () => "[REDACTED:PRIVATE_KEY]",
+    replace: (match: string) => preserveLineCountReplacement(match, "[REDACTED:PRIVATE_KEY]"),
   },
   {
     type: "BEARER_TOKEN",
@@ -395,15 +624,54 @@ const SECRET_PATTERNS: ReadonlyArray<{ type: string; regex: RegExp; replace: (ma
   },
 ];
 
+// Applied only in "config" and "output" contexts (never "source") to catch
+// KEY=value / "key": "value" secrets without false positives on source code.
+const CONTEXTUAL_KV_SECRET_RE =
+  /(?<![A-Za-z0-9_])(["']?[A-Za-z0-9_-]*(?:SECRET|TOKEN|PASSWORD|PASSWD|API_?KEY|PRIVATE_?KEY|ACCESS_?KEY|AUTH_?KEY)["']?)(\s*[:=]\s*["']?)([^\s"'`<>#;,\r\n]{16,})(["']?)/gi;
+
+function isBenignKvValue(val: string): boolean {
+  const trimmed = val.trim();
+  if (!trimmed) return true;
+  if (trimmed.startsWith("[REDACTED:")) return true;
+  if (trimmed.startsWith("http://") || trimmed.startsWith("https://")) return true;
+  if (trimmed.startsWith("/") || trimmed.startsWith("./") || trimmed.startsWith("../")) return true;
+  if (trimmed.startsWith("${") || trimmed.startsWith("$")) return true;
+  return false;
+}
+
 /**
- * Redacts high-confidence secrets from tool outputs, logs, and SQLite records.
+ * Redacts high-confidence secrets from tool outputs, logs, and SQLite records
+ * while guaranteeing exact newline preservation across all contexts.
  */
-export function redactSecrets(text: string): string {
+export function redactSecrets(text: string, context: RedactContext = "source"): string {
   if (!text) return text;
   let result = text;
-  for (const rule of SECRET_PATTERNS) {
+
+  // 1. Exact runtime secrets first (e.g. ownerToken)
+  if (runtimeSecrets.size > 0) {
+    for (const secret of runtimeSecrets) {
+      if (result.includes(secret)) {
+        result = result.split(secret).join(preserveLineCountReplacement(secret, "[REDACTED:RUNTIME_SECRET]"));
+      }
+    }
+  }
+
+  // 2. High-confidence universal patterns (all contexts)
+  for (const rule of BASE_SECRET_PATTERNS) {
     result = result.replace(rule.regex, rule.replace as (...args: string[]) => string);
   }
+
+  // 3. Context-specific KEY=value / JSON/YAML secret scrubbing for config & output
+  if (context === "config" || context === "output") {
+    result = result.replace(
+      CONTEXTUAL_KV_SECRET_RE,
+      (full, key: string, sepPart: string, value: string, quoteClose: string) => {
+        if (isBenignKvValue(value)) return full;
+        return `${key}${sepPart}[REDACTED:SECRET_VALUE]${quoteClose}`;
+      },
+    );
+  }
+
   return result;
 }
 

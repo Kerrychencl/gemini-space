@@ -5,6 +5,11 @@ import { AgyToolExecutionError, formatAgyTimestamp } from "./agy-tool-schemas.js
 import type { DiagnosticProfileConfig, DiagnosticsConfig, ShellSandboxConfig } from "./config.js";
 import { spawnDirectCommand } from "./pty-provider.js";
 import { redactSecrets, resolveSafePath, type PathGuardPolicy } from "./security.js";
+import {
+  computeWorkspaceFingerprint,
+  formatCachedVerificationBanner,
+  sharedVerificationCache,
+} from "./verification-cache.js";
 
 export type DiagnosticSeverity = "error" | "warning" | "info";
 
@@ -301,6 +306,27 @@ export async function executeRunDiagnostics(
   const argv = [...profile.command.slice(1), ...safePaths];
   const env = buildCommandEnv(safeCwd, options.sandbox);
 
+  const noCache = args.NoCache === true;
+  const isStaticParser =
+    profile.parser === "tsc" || profile.parser === "ruff" || profile.parser === "eslint";
+  let cacheKey: string | null = null;
+  if (!noCache && isStaticParser) {
+    const fp = computeWorkspaceFingerprint(safeCwd);
+    if (fp) {
+      cacheKey = `diag\0${profileName}\0${safeCwd}\0${executable}\0${argv.join("\0")}\0${maxIssues}\0${fp}`;
+      const hit = sharedVerificationCache.get(cacheKey);
+      if (hit) {
+        const cached = hit.value as { text: string; isError?: boolean; data: DiagnosticRunResult };
+        const banner = formatCachedVerificationBanner(hit.ageMs, hit.originalDurationMs, "NoCache=true");
+        return {
+          text: `${banner}\n${cached.text}`,
+          isError: cached.isError,
+          data: cached.data,
+        };
+      }
+    }
+  }
+
   const startedAt = Date.now();
   let timedOut = false;
   let exitCode = 0;
@@ -354,7 +380,7 @@ export async function executeRunDiagnostics(
   }
 
   const durationMs = Date.now() - startedAt;
-  const cleanOutput = redactSecrets(stripAnsiAndDecode(Buffer.concat(chunks)));
+  const cleanOutput = redactSecrets(stripAnsiAndDecode(Buffer.concat(chunks)), "output");
   const allIssues = dedupeAndSortIssues(parseDiagnosticOutput(profile.parser, cleanOutput));
   const truncated = allIssues.length > maxIssues;
   const issues = truncated ? allIssues.slice(0, maxIssues) : allIssues;
@@ -388,5 +414,9 @@ export async function executeRunDiagnostics(
 
   const completed = formatAgyTimestamp();
   const text = `Created At: ${created}\nCompleted At: ${completed}\n${JSON.stringify(data, null, 2)}`;
-  return { text, isError: false, data };
+  const result = { text, isError: false, data };
+  if (cacheKey && !timedOut) {
+    sharedVerificationCache.set(cacheKey, result, durationMs);
+  }
+  return result;
 }

@@ -24,6 +24,7 @@ export const DEFAULT_MAX_CHECKPOINTS = 50;
 const GIT_MAX_BUFFER = 4 * 1024 * 1024;
 
 export type CheckpointKind = "git" | "sqlite";
+export type CheckpointStatus = "pending" | "committed" | "aborted";
 
 export interface CheckpointMeta {
   id: number;
@@ -34,6 +35,7 @@ export interface CheckpointMeta {
   gitTree: string | null;
   summary: string;
   fileCount: number;
+  status: CheckpointStatus;
 }
 
 export interface CheckpointDiffFile {
@@ -67,6 +69,12 @@ interface CheckpointRow {
   git_tree: string | null;
   summary: string;
   file_count: number;
+  status?: string;
+}
+
+function normalizeCheckpointStatus(raw: string | undefined): CheckpointStatus {
+  if (raw === "pending" || raw === "aborted") return raw;
+  return "committed";
 }
 
 interface SnapshotRowForBatch {
@@ -179,10 +187,12 @@ export class CheckpointStore {
     workspaceRoot: string;
     summary: string;
     preferGit?: boolean;
+    status?: CheckpointStatus;
   }): CheckpointMeta {
     const sessionId = entry.mcpSessionId?.trim() || "stateless";
     const now = Date.now();
     const preferGit = entry.preferGit !== false;
+    const status: CheckpointStatus = entry.status ?? "committed";
     const gitRoot = preferGit ? detectGitRoot(entry.workspaceRoot) : null;
 
     let kind: CheckpointKind = "sqlite";
@@ -210,10 +220,10 @@ export class CheckpointStore {
       () => {
         const res = sqlite
           .prepare(
-            `insert into checkpoints (created_at, mcp_session_id, kind, workspace_root, git_tree, summary, file_count)
-             values (?, ?, ?, ?, ?, ?, ?)`,
+            `insert into checkpoints (created_at, mcp_session_id, kind, workspace_root, git_tree, summary, file_count, status)
+             values (?, ?, ?, ?, ?, ?, ?, ?)`,
           )
-          .run(now, sessionId, kind, workspaceRoot, gitTree, entry.summary, fileCount);
+          .run(now, sessionId, kind, workspaceRoot, gitTree, entry.summary, fileCount, status);
 
         sqlite
           .prepare(
@@ -236,14 +246,47 @@ export class CheckpointStore {
       gitTree,
       summary: entry.summary,
       fileCount,
+      status,
     };
+  }
+
+  markCheckpointStatus(id: number, status: CheckpointStatus): boolean {
+    const res = this.database.sqlite
+      .prepare("update checkpoints set status = ? where id = ?")
+      .run(status, id);
+    return Number(res.changes ?? 0) > 0;
+  }
+
+  listPendingCheckpoints(limit = 10): CheckpointMeta[] {
+    const safeLimit = Math.max(1, Math.min(limit, 50));
+    const rows = this.database.sqlite
+      .prepare(
+        `select id, created_at, mcp_session_id, kind, workspace_root, git_tree, summary, file_count, status
+         from checkpoints
+         where status = 'pending'
+         order by id desc
+         limit ?`,
+      )
+      .all(safeLimit) as unknown as CheckpointRow[];
+
+    return rows.map((r) => ({
+      id: Number(r.id),
+      createdAt: Number(r.created_at),
+      mcpSessionId: String(r.mcp_session_id),
+      kind: (r.kind === "git" ? "git" : "sqlite") as CheckpointKind,
+      workspaceRoot: String(r.workspace_root),
+      gitTree: r.git_tree ? String(r.git_tree) : null,
+      summary: String(r.summary),
+      fileCount: Number(r.file_count ?? 0),
+      status: normalizeCheckpointStatus(r.status),
+    }));
   }
 
   listCheckpoints(limit = 30): CheckpointMeta[] {
     const safeLimit = Math.max(1, Math.min(limit, 100));
     const rows = this.database.sqlite
       .prepare(
-        `select id, created_at, mcp_session_id, kind, workspace_root, git_tree, summary, file_count
+        `select id, created_at, mcp_session_id, kind, workspace_root, git_tree, summary, file_count, status
          from checkpoints
          order by id desc
          limit ?`,
@@ -259,13 +302,14 @@ export class CheckpointStore {
       gitTree: r.git_tree ? String(r.git_tree) : null,
       summary: String(r.summary),
       fileCount: Number(r.file_count ?? 0),
+      status: normalizeCheckpointStatus(r.status),
     }));
   }
 
   getCheckpointDiff(id: number, options?: { policy?: PathGuardPolicy }): CheckpointDiffResult {
     const row = this.database.sqlite
       .prepare(
-        `select id, created_at, mcp_session_id, kind, workspace_root, git_tree, summary, file_count
+        `select id, created_at, mcp_session_id, kind, workspace_root, git_tree, summary, file_count, status
          from checkpoints
          where id = ?`,
       )
@@ -354,7 +398,7 @@ export class CheckpointStore {
   ): Promise<CheckpointUndoResult> {
     const row = this.database.sqlite
       .prepare(
-        `select id, created_at, mcp_session_id, kind, workspace_root, git_tree, summary, file_count
+        `select id, created_at, mcp_session_id, kind, workspace_root, git_tree, summary, file_count, status
          from checkpoints
          where id = ?`,
       )
@@ -419,6 +463,10 @@ export class CheckpointStore {
           }
         }
       });
+
+      if (row.status === "pending") {
+        this.markCheckpointStatus(id, "aborted");
+      }
 
       return {
         id,
@@ -492,6 +540,10 @@ export class CheckpointStore {
         writeFileSync(safePath, restored);
         restoredCount += 1;
       });
+    }
+
+    if (row.status === "pending") {
+      this.markCheckpointStatus(id, "aborted");
     }
 
     return {

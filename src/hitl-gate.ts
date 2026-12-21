@@ -4,7 +4,13 @@ import { AgyToolExecutionError } from "./agy-tool-schemas.js";
 import type { HitlConfig } from "./config.js";
 import { openDatabase, type DatabaseHandle } from "./db/client.js";
 import { expandHomePath } from "./path-utils.js";
-import { isPathInsideRoot, redactSecrets, resolveCanonicalPath } from "./security.js";
+import {
+  isGlobPattern,
+  isPathInsideRoot,
+  matchesPathGlob,
+  redactSecrets,
+  resolveCanonicalPath,
+} from "./security.js";
 
 export type HitlToolName = "write_file" | "edit_file" | "run_command" | (string & {});
 export type HitlApprovalStatus = "pending" | "approved" | "denied" | "expired";
@@ -313,6 +319,12 @@ export class HitlGate {
     for (const rawRule of this.config.protectedWritePaths) {
       const rule = rawRule.trim();
       if (!rule) continue;
+      if (isGlobPattern(rule)) {
+        if (matchesPathGlob(targetCanonical, rule, { workspace: this.options.workspace ?? process.cwd() })) {
+          return `matched protected write path "${rawRule}"`;
+        }
+        continue;
+      }
       const isPathRule =
         rule.includes("/")
         || rule.includes("\\")

@@ -320,6 +320,10 @@ export const AGY_BUILTIN_DECLARATIONS: readonly AgyFunctionDeclaration[] = [
           maximum: 200,
           description: "Optional maximum number of structured issues to return (default from config, max 200).",
         },
+        NoCache: {
+          type: "BOOLEAN",
+          description: "When true, bypasses the read-only workspace fingerprint verification cache and forces a fresh run.",
+        },
         Workspace: {
           type: "STRING",
           minLength: 1,

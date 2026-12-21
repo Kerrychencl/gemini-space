@@ -14,9 +14,12 @@ import type { MultimodalConfig } from "./config.js";
 import { renderMultimodalTextFallback } from "./multimodal.js";
 import {
   containsRedactedMarker,
+  detectRedactContextForPath,
+  getRuntimeSecretVersion,
   redactSecrets,
   resolveSafePath,
   type PathGuardPolicy,
+  type RedactContext,
 } from "./security.js";
 
 export interface InlineMediaItem {
@@ -238,6 +241,7 @@ function formatPaginatedTextOutput(
   startLineArg: number | undefined,
   endLineArg: number | undefined,
   byteOffsetArg: number | undefined,
+  redactContext: RedactContext = "source",
 ): FileToolExecutionOutput {
   if (rawText === "") {
     return {
@@ -246,7 +250,9 @@ function formatPaginatedTextOutput(
     };
   }
 
-  let text = rawText;
+  // Redact before splitting/numbering: redactSecrets preserves exact newline
+  // count so line numbers never drift and secrets cannot leak across byte pages.
+  let text = redactSecrets(rawText, redactContext);
   const trailingNewline = text.endsWith("\n");
   if (trailingNewline) {
     text = text.slice(0, -1);
@@ -255,8 +261,8 @@ function formatPaginatedTextOutput(
   const total = lines.length;
 
   const start = Math.min(startLineArg ?? 1, total);
-  let end = endLineArg !== undefined ? Math.min(endLineArg, total) : total;
-  end = Math.min(end, start + MAX_READ_LINES - 1);
+  const requestedEnd = endLineArg !== undefined ? Math.min(endLineArg, total) : total;
+  const end = Math.min(requestedEnd, start + MAX_READ_LINES - 1);
 
   const rendered: string[] = [];
   for (let i = start; i <= end; i += 1) {
@@ -274,11 +280,34 @@ function formatPaginatedTextOutput(
   const sliced = sliceUtf8RenderedBlob(blob, offset, MAX_READ_BYTES);
   const blobLen = sliced.blobLen;
   const truncated = sliced.truncated;
-  const sliceEnd = sliced.sliceEnd;
+  let sliceEnd = sliced.sliceEnd;
   let body = sliced.body;
+
+  // Snap multi-line byte truncation on offset 0 to a complete line boundary.
+  let lastOutputLine = end;
+  if (truncated && offset === 0) {
+    const lastNl = body.lastIndexOf("\n");
+    if (lastNl > 0) {
+      body = body.slice(0, lastNl);
+      sliceEnd = Buffer.byteLength(body, "utf8") + 1;
+      lastOutputLine = start + body.split("\n").length - 1;
+    } else {
+      lastOutputLine = start;
+    }
+  }
 
   if (!truncated && !trailingNewline && end === total) {
     body += "\n(no newline at end of file)";
+  }
+
+  const hitLineCap = end < requestedEnd;
+  let continuationFooter = "";
+  if ((truncated || hitLineCap) && lastOutputLine < total) {
+    continuationFooter = `\n[continuation: ${JSON.stringify({
+      last_output_line: lastOutputLine,
+      remaining_start_line: lastOutputLine + 1,
+      remaining_end_line: total,
+    })}]`;
   }
 
   let header: string;
@@ -291,12 +320,15 @@ function formatPaginatedTextOutput(
     if (truncated) {
       header +=
         `, truncated at the 46080-byte limit. To read the rest of this line range, call this tool again with the same StartLine and EndLine and ByteOffset=${sliceEnd}`;
+      if (lastOutputLine < total) {
+        header += ` (or StartLine=${lastOutputLine + 1})`;
+      }
     }
     header += ".";
   }
 
   return {
-    text: `ContentHash: ${contentHash}\n${header}\n${redactSecrets(body)}`,
+    text: `ContentHash: ${contentHash}\n${header}\n${body}${continuationFooter}`,
     images: [],
   };
 }
@@ -369,8 +401,9 @@ export async function executeReadFile(
   }
 
   const canCacheText = st.size <= READ_FILE_CACHE_MAX_BYTES;
+  const redactContext = detectRedactContextForPath(resolvedPath);
   const cacheKey = canCacheText
-    ? `${resolvedPath}\0${st.mtimeMs}\0${st.size}\0${startLineArg ?? ""}\0${endLineArg ?? ""}\0${byteOffsetArg ?? ""}`
+    ? `${resolvedPath}\0${st.mtimeMs}\0${st.size}\0${startLineArg ?? ""}\0${endLineArg ?? ""}\0${byteOffsetArg ?? ""}\0${getRuntimeSecretVersion()}`
     : null;
   if (cacheKey && readFileLruCache.has(cacheKey)) {
     const cached = readFileLruCache.get(cacheKey)!;
@@ -427,7 +460,14 @@ export async function executeReadFile(
   }
 
   const text = decodeTextStrict(raw, resolvedPath);
-  const output = formatPaginatedTextOutput(text, contentHash, startLineArg, endLineArg, byteOffsetArg);
+  const output = formatPaginatedTextOutput(
+    text,
+    contentHash,
+    startLineArg,
+    endLineArg,
+    byteOffsetArg,
+    redactContext,
+  );
   readFileCacheMisses += 1;
   if (cacheKey) {
     setReadFileCacheEntry(cacheKey, output);
