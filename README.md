@@ -1,12 +1,12 @@
 # Gemini Space
 
-[![CI](https://github.com/Kerrychencl/gemini-space/actions/workflows/ci.yml/badge.svg)](https://github.com/Kerrychencl/gemini-space/actions/workflows/ci.yml)
+[![CI](https://github.com/Kerrychencl/gemini-workspace/actions/workflows/ci.yml/badge.svg)](https://github.com/Kerrychencl/gemini-workspace/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](./LICENSE)
 [![Node.js >= 22.19](https://img.shields.io/badge/node-%3E%3D22.19-339933.svg)](https://nodejs.org)
 
 **將你的本機開發環境安全地交給 Google Gemini 網頁版（與 Gemini Task 多並行子代理）——提供 Gemini 最熟悉的 Antigravity（`agy`）工具介面、高速批次工具、無頭瀏覽器預覽與完整人類可視化治理面板。**
 
-> 本專案衍伸自上游 **[gemini-workspace](https://github.com/cunninghamcard-bit/gemini-space)**（原名 `gemini-space`），並在保留既有 `~/.devspace` 設定與 Docker 資料卷相容性的前提下，大幅擴充跨平台安全防護（Windows / macOS / Linux）、`/web/` 即時治理中控台、無頭瀏覽器預覽、本機 MCP Hub 聚合與 `agy-fast` v0.4.0 高速批次工具。
+> 本專案衍伸自上游 **[gemini-workspace](https://github.com/cunninghamcard-bit/gemini-workspace)**（原名 `gemini-space`），並在保留既有 `~/.devspace` 設定與 Docker 資料卷相容性的前提下，大幅擴充跨平台安全防護（Windows / macOS / Linux）、`/web/` 即時治理中控台、無頭瀏覽器預覽、本機 MCP Hub 聚合與 `agy-fast` v0.4.0 高速批次工具。
 
 ---
 
@@ -93,8 +93,8 @@ flowchart LR
 容器映像已預裝 `Node.js 22`、`git`、`ripgrep`、`python3`、`poppler-utils` 與 Playwright 無頭 Chromium，並自動以非特權沙盒使用者（UID 1001）執行終端指令：
 
 ```bash
-git clone https://github.com/Kerrychencl/gemini-space.git
-cd gemini-space
+git clone https://github.com/Kerrychencl/gemini-workspace.git
+cd gemini-workspace
 docker compose up -d --build
 ```
 
@@ -110,8 +110,8 @@ docker exec gemini-space node /app/bin/devspace.js doctor
 前置需求：**Node.js `>= 22.19`**、`pnpm`，以及將本機 `7676` 埠暴露為 HTTPS 的隧道（如 Tailscale Funnel 或 Cloudflare Tunnel）。
 
 ```bash
-git clone https://github.com/Kerrychencl/gemini-space.git
-cd gemini-space
+git clone https://github.com/Kerrychencl/gemini-workspace.git
+cd gemini-workspace
 pnpm install
 pnpm build
 
@@ -191,7 +191,7 @@ pnpm release:check                         # 發布前全量品質閘門（型�
 
 ## 致謝與上游專案
 
-- **[gemini-workspace](https://github.com/cunninghamcard-bit/gemini-space)**（原 `gemini-space`）：本專案的直接上游，奠定了專為 Google Gemini 網頁版與多子代理打造的純 Node.js Antigravity 工具引擎、45 秒 Smart Hold 與 Code Mode 核心架構。
+- **[gemini-workspace](https://github.com/cunninghamcard-bit/gemini-workspace)**（原 `gemini-space`）：本專案的直接上游，奠定了專為 Google Gemini 網頁版與多子代理打造的純 Node.js Antigravity 工具引擎、45 秒 Smart Hold 與 Code Mode 核心架構。
 - **[@waishnav/devspace](https://github.com/Waishnav/devspace)**：提供最初的 OAuth 2.1 與 SQLite 狀態持久化基礎。
 - **[INK-Q/agy-fast](https://github.com/INK-Q/agy-fast)**：提供內嵌的高速批次搜尋、大綱解析、符號直取、原子多檔編輯與並行檢查引擎（已同步至 v0.4.0）。
 

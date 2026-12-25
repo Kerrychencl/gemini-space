@@ -93,5 +93,9 @@ ENV PLAYWRIGHT_BROWSERS_PATH=/ms-playwright
 RUN npx -y playwright install --with-deps chromium \
     && chmod -R a+rX /ms-playwright
 
+# Install ffmpeg (and ffprobe) for direct video inspection and merging
+RUN apt-get update && apt-get install -y --no-install-recommends ffmpeg \
+    && rm -rf /var/lib/apt/lists/*
+
 ENTRYPOINT ["/usr/bin/tini", "-s", "--", "/app/docker-entrypoint.sh"]
 CMD ["serve"]
