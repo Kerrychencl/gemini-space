@@ -1,6 +1,6 @@
 # Gemini Space
 
-[![CI](https://github.com/Kerrychencl/gemini-workspace/actions/workflows/ci.yml/badge.svg)](https://github.com/Kerrychencl/gemini-workspace/actions/workflows/ci.yml)
+[![CI](https://github.com/Kerrychencl/gemini-space/actions/workflows/ci.yml/badge.svg)](https://github.com/Kerrychencl/gemini-space/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](./LICENSE)
 [![Node.js >= 22.19](https://img.shields.io/badge/node-%3E%3D22.19-339933.svg)](https://nodejs.org)
 
@@ -93,8 +93,8 @@ flowchart LR
 容器映像已預裝 `Node.js 22`、`git`、`ripgrep`、`python3`、`poppler-utils` 與 Playwright 無頭 Chromium，並自動以非特權沙盒使用者（UID 1001）執行終端指令：
 
 ```bash
-git clone https://github.com/Kerrychencl/gemini-workspace.git
-cd gemini-workspace
+git clone https://github.com/Kerrychencl/gemini-space.git
+cd gemini-space
 docker compose up -d --build
 ```
 
@@ -110,8 +110,8 @@ docker exec gemini-space node /app/bin/devspace.js doctor
 前置需求：**Node.js `>= 22.19`**、`pnpm`，以及將本機 `7676` 埠暴露為 HTTPS 的隧道（如 Tailscale Funnel 或 Cloudflare Tunnel）。
 
 ```bash
-git clone https://github.com/Kerrychencl/gemini-workspace.git
-cd gemini-workspace
+git clone https://github.com/Kerrychencl/gemini-space.git
+cd gemini-space
 pnpm install
 pnpm build
 
