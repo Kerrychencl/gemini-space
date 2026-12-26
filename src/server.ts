@@ -14,6 +14,7 @@ import { createActivityWebRouter, type ActivityWebRouter, WORKSPACE_WEB_PATH } f
 import { AgyBridge, buildServerInstructions, type BridgeToolCallResult } from "./agy-bridge.js";
 import { CodeModeManager, codeModeToolDefinitions } from "./code-mode.js";
 import { loadConfig, type ServerConfig } from "./config.js";
+import { openDatabase } from "./db/client.js";
 import { HitlGate } from "./hitl-gate.js";
 import { logEvent, requestIp, requestPath } from "./logger.js";
 import { McpHubManager } from "./mcp-hub.js";
@@ -104,8 +105,9 @@ export async function createServer(
   };
 
   let activityStore: ActivityStore | undefined;
+  const sharedDb = openDatabase(config.stateDir);
 
-  const oauthProvider = new SingleUserOAuthProvider(config.oauth, mcpUrl, config.stateDir, {
+  const oauthProvider = new SingleUserOAuthProvider(config.oauth, mcpUrl, sharedDb, {
     onFamilyRevoked: (familyId) => {
       closeActiveMcpConnections(familyId);
       logEvent(config.logging, "warn", "oauth_family_revoked", { familyId });
@@ -150,8 +152,8 @@ export async function createServer(
   const hitlGate = config.security?.hitl
     ? new HitlGate(config.stateDir, config.security.hitl, { workspace: config.agy.workspace })
     : undefined;
-  const snapshotStore = new SnapshotStore(config.stateDir);
-  const checkpointStore = new CheckpointStore(config.stateDir, snapshotStore);
+  const snapshotStore = new SnapshotStore(sharedDb);
+  const checkpointStore = new CheckpointStore(sharedDb, snapshotStore);
   const bridge = options.bridge ?? new AgyBridge(config.agy, config.logging, {
     security: config.security,
     diagnostics: config.diagnostics,
@@ -163,7 +165,14 @@ export async function createServer(
     selfServerPort: config.listenPort,
   });
   if (ownsBridge) {
-    await bridge.start();
+    try {
+      await bridge.start();
+    } catch (err) {
+      hitlGate?.close();
+      oauthProvider.close();
+      sharedDb.close();
+      throw err;
+    }
   }
 
   const mcpHub = new McpHubManager(config.mcpHub, {
@@ -183,7 +192,7 @@ export async function createServer(
     : undefined;
 
   activityStore = config.activity.enabled || config.ui.enabled
-    ? new ActivityStore(config.stateDir, config.activity.maxCalls)
+    ? new ActivityStore(sharedDb, config.activity.maxCalls)
     : undefined;
 
   const skillRegistry = new SkillRegistry(config.skills);
@@ -425,6 +434,7 @@ export async function createServer(
         hitlGate?.close();
         skillRegistry.close();
         oauthProvider.close();
+        sharedDb.close();
       })();
       return closePromise;
     },

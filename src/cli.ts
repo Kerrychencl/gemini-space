@@ -1,7 +1,9 @@
 #!/usr/bin/env node
+import { realpath } from "node:fs/promises";
 import { createRequire } from "node:module";
-import { satisfies } from "semver";
-import { formatDoctorReport, runDoctorReport } from "./doctor.js";
+import { basename } from "node:path";
+import { fileURLToPath } from "node:url";
+import { formatDoctorReport, runDoctorReport, sanitizeDoctorValue } from "./doctor.js";
 import { createServer } from "./server.js";
 import { shutdownHttpServer } from "./server-shutdown.js";
 import {
@@ -24,8 +26,57 @@ type Command =
 const require = createRequire(import.meta.url);
 const SUPPORTED_NODE_RANGE = (require("../package.json") as { engines: { node: string } }).engines.node;
 
+type SemverTuple = [number, number, number];
+
+function parseSemverTuple(raw: string): SemverTuple | null {
+  const cleaned = raw.trim().replace(/^v/i, "").split("-", 1)[0] ?? "";
+  const match = /^(\d+)(?:\.(\d+))?(?:\.(\d+))?$/.exec(cleaned);
+  if (!match) return null;
+  return [
+    Number(match[1]),
+    match[2] !== undefined ? Number(match[2]) : 0,
+    match[3] !== undefined ? Number(match[3]) : 0,
+  ];
+}
+
+function compareSemver(a: SemverTuple, b: SemverTuple): number {
+  if (a[0] !== b[0]) return a[0] - b[0];
+  if (a[1] !== b[1]) return a[1] - b[1];
+  return a[2] - b[2];
+}
+
+export function isNodeVersionSupported(
+  nodeVersion: string,
+  range: string = SUPPORTED_NODE_RANGE,
+): boolean {
+  const actual = parseSemverTuple(nodeVersion);
+  if (!actual) return false;
+  const comparators = range.trim().split(/\s+/).filter(Boolean);
+  if (comparators.length === 0) {
+    return actual[0] > 22 || (actual[0] === 22 && actual[1] >= 5);
+  }
+  for (const token of comparators) {
+    const m = /^(>=|<=|>|<|=)?(\d+(?:\.\d+){0,2})$/.exec(token);
+    if (!m) return false;
+    const op = m[1] ?? "=";
+    const target = parseSemverTuple(m[2]!);
+    if (!target) return false;
+    const cmp = compareSemver(actual, target);
+    if (op === ">=" && !(cmp >= 0)) return false;
+    if (op === "<=" && !(cmp <= 0)) return false;
+    if (op === ">" && !(cmp > 0)) return false;
+    if (op === "<" && !(cmp < 0)) return false;
+    if (op === "=" && cmp !== 0) return false;
+  }
+  return true;
+}
+
+export function sanitizeConfigForDisplay(config: unknown): unknown {
+  return sanitizeDoctorValue(config);
+}
+
 async function main(argv: string[]): Promise<void> {
-  if (!satisfies(process.versions.node, SUPPORTED_NODE_RANGE)) {
+  if (!isNodeVersionSupported(process.versions.node, SUPPORTED_NODE_RANGE)) {
     throw new Error(
       `Unsupported Node.js ${process.versions.node}. Supported range: ${SUPPORTED_NODE_RANGE}`,
     );
@@ -65,9 +116,12 @@ function normalizeCommand(raw: string | undefined): Command {
 }
 
 async function runServe(): Promise<void> {
-  const { app, config, close } = await createServer();
+  const { app, config, bridge, close } = await createServer();
   const httpServer = app.listen(config.listenPort, config.host, () => {
-    console.log(`devspace agy-bridge listening on http://${config.host}:${config.listenPort}/mcp`);
+    const addr = httpServer.address();
+    const actualPort = typeof addr === "object" && addr ? addr.port : config.listenPort;
+    bridge.setServerPort(actualPort);
+    console.log(`devspace agy-bridge listening on http://${config.host}:${actualPort}/mcp`);
     console.log(`public base url: ${config.publicBaseUrl}`);
     console.log(`agy binary: ${config.agy.bin}`);
     console.log(`agy workspace: ${config.agy.workspace}`);
@@ -136,14 +190,7 @@ function runConfigCommand(args: string[]): void {
   const files = loadDevspaceFiles();
   if (!sub || sub === "show" || sub === "path") {
     console.log(files.configPath);
-    const cloned = structuredClone(files.config) as Record<string, unknown>;
-    const agyCfg = cloned.agy as Record<string, unknown> | undefined;
-    const mmCfg = agyCfg?.multimodal as Record<string, unknown> | undefined;
-    const visionCfg = mmCfg?.visionApi as Record<string, unknown> | undefined;
-    if (visionCfg && typeof visionCfg.apiKey === "string" && visionCfg.apiKey.length > 0) {
-      visionCfg.apiKey = "[REDACTED:API_KEY]";
-    }
-    console.log(JSON.stringify(cloned, null, 2));
+    console.log(JSON.stringify(sanitizeConfigForDisplay(files.config), null, 2));
     return;
   }
   if (sub === "set" && key && rawVal !== undefined) {
@@ -175,7 +222,22 @@ function printHelp(): void {
   );
 }
 
-main(process.argv.slice(2)).catch((error: unknown) => {
-  console.error(error instanceof Error ? error.message : String(error));
-  process.exit(1);
-});
+async function isCliEntrypoint(): Promise<boolean> {
+  if (!process.argv[1]) return false;
+  try {
+    const entry = await realpath(process.argv[1]);
+    const self = await realpath(fileURLToPath(import.meta.url));
+    if (entry === self) return true;
+    const base = basename(entry).toLowerCase();
+    return base === "devspace.js" || base === "gemini-space.js";
+  } catch {
+    return false;
+  }
+}
+
+if (await isCliEntrypoint()) {
+  main(process.argv.slice(2)).catch((error: unknown) => {
+    console.error(error instanceof Error ? error.message : String(error));
+    process.exit(1);
+  });
+}

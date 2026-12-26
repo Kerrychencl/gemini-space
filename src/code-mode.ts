@@ -15,6 +15,7 @@ const DEFAULT_SCRIPT_TIMEOUT_MS = 300_000;
 const DEFAULT_MEMORY_LIMIT_MB = 256;
 const MAX_CALLS_PER_SCRIPT = 64;
 const COMPLETED_TTL_MS = 10 * 60_000;
+const IN_FLIGHT_DRAIN_TIMEOUT_MS = 5_000;
 const MAX_SNAPSHOT_FILE_BYTES = 2 * 1024 * 1024; // 2 MB
 const MAX_SNAPSHOT_TOTAL_BYTES = 20 * 1024 * 1024; // 20 MB
 
@@ -274,7 +275,7 @@ export class CodeModeManager {
     }
     if (execution.status === "running") {
       execution.abort("Execution cancelled by caller.");
-      await this.waitForCompletion(execution, 2_000);
+      await this.waitForCompletion(execution, IN_FLIGHT_DRAIN_TIMEOUT_MS + 2_000);
     }
     return this.snapshot(execution);
   }
@@ -355,18 +356,23 @@ export class CodeModeManager {
     const restoreRollbackSnapshots = async () => {
       if (snapshots.size === 0) return;
       const policy = this.bridge.getPathGuardPolicy(execution.mcpSessionId);
+      const sessionWorkspace = this.bridge.getWorkspace(execution.mcpSessionId);
       const entries = [...snapshots.entries()].reverse();
       for (const [filePath, snap] of entries) {
         try {
           const safePath = policy ? resolveSafePath(filePath, policy) : filePath;
-          await this.bridge.withPathWriteLock(safePath, async () => {
-            if (!snap.existed) {
-              if (existsSync(safePath)) unlinkSync(safePath);
-            } else if (snap.bytes !== null) {
-              mkdirSync(dirname(safePath), { recursive: true });
-              writeFileSync(safePath, snap.bytes);
-            }
-          });
+          await this.bridge.withPathWriteLock(
+            safePath,
+            async () => {
+              if (!snap.existed) {
+                if (existsSync(safePath)) unlinkSync(safePath);
+              } else if (snap.bytes !== null) {
+                mkdirSync(dirname(safePath), { recursive: true });
+                writeFileSync(safePath, snap.bytes);
+              }
+            },
+            sessionWorkspace,
+          );
           execution.rolledBackFiles.push(safePath);
         } catch {
           // Best-effort rollback
@@ -403,21 +409,53 @@ export class CodeModeManager {
     });
 
     let aborted = false;
+    let runFinished = false;
+    let workerExited = false;
+    let finalStatus: CodeExecutionStatus = "failed";
     let abortReason = "Execution cancelled.";
     let forceKillTimer: NodeJS.Timeout | undefined;
     let callCount = 0;
     let batchCheckpointId: number | null | undefined;
+    const inFlightToolCalls = new Set<Promise<void>>();
+
+    const safePostMessage = (message: unknown): void => {
+      if (workerExited) return;
+      try {
+        worker.postMessage(message);
+      } catch {
+        // Ignore harmless post-exit/post-terminate errors
+      }
+    };
+
+    const drainInFlightToolCalls = async (timeoutMs = IN_FLIGHT_DRAIN_TIMEOUT_MS): Promise<void> => {
+      const deadline = Date.now() + timeoutMs;
+      while (inFlightToolCalls.size > 0) {
+        const remainingMs = deadline - Date.now();
+        if (remainingMs <= 0) break;
+        const pending = [...inFlightToolCalls];
+        let timer: NodeJS.Timeout | undefined;
+        try {
+          const outcome = await Promise.race([
+            Promise.allSettled(pending).then(() => "settled" as const),
+            new Promise<"timeout">((resolveTimeout) => {
+              timer = setTimeout(() => resolveTimeout("timeout"), remainingMs);
+              timer.unref();
+            }),
+          ]);
+          if (outcome === "timeout") break;
+        } finally {
+          if (timer) clearTimeout(timer);
+        }
+      }
+    };
 
     const triggerAbort = (reason: string) => {
-      if (aborted) return;
+      if (aborted || runFinished) return;
       aborted = true;
       abortReason = reason;
-      try {
-        worker.postMessage({ type: "abort", reason });
-      } catch {
-        // ignore if worker already exited
-      }
+      safePostMessage({ type: "abort", reason });
       forceKillTimer = setTimeout(() => {
+        workerExited = true;
         void worker.terminate();
       }, 1_000);
       forceKillTimer.unref();
@@ -438,12 +476,13 @@ export class CodeModeManager {
     };
 
     try {
-      await new Promise<void>((resolveRun) => {
+      finalStatus = await new Promise<CodeExecutionStatus>((resolveRun) => {
         let finished = false;
-        const finishRun = () => {
+        const finishRun = (status: CodeExecutionStatus) => {
           if (finished) return;
           finished = true;
-          resolveRun();
+          runFinished = true;
+          resolveRun(status);
         };
 
         worker.on("message", (msg: unknown) => {
@@ -462,14 +501,14 @@ export class CodeModeManager {
               ? payload.args
               : {}) as Record<string, unknown>;
 
-            void (async () => {
-              if (aborted) {
-                worker.postMessage({ type: "tool_result", id: callId, ok: false, error: abortReason });
+            const callPromise = (async () => {
+              if (aborted || runFinished) {
+                safePostMessage({ type: "tool_result", id: callId, ok: false, error: abortReason });
                 return;
               }
               callCount += 1;
               if (callCount > MAX_CALLS_PER_SCRIPT) {
-                worker.postMessage({
+                safePostMessage({
                   type: "tool_result",
                   id: callId,
                   ok: false,
@@ -494,7 +533,7 @@ export class CodeModeManager {
                       : executeCodeModeTree(toolArgs, policy);
                   const durationMs = Date.now() - t0;
                   execution.calls.push({ tool: toolName, durationMs, isError: false });
-                  worker.postMessage({ type: "tool_result", id: callId, ok: true, result: searchRes });
+                  safePostMessage({ type: "tool_result", id: callId, ok: true, result: searchRes });
                   return;
                 }
 
@@ -519,6 +558,10 @@ export class CodeModeManager {
                     batchCheckpointId = null;
                   }
                 }
+                if (aborted || runFinished) {
+                  safePostMessage({ type: "tool_result", id: callId, ok: false, error: abortReason });
+                  return;
+                }
                 const effectiveToolArgs =
                   execution.dryRun && toolName === "apply_edits"
                     ? { ...toolArgs, dryRun: true }
@@ -542,9 +585,9 @@ export class CodeModeManager {
                   isError: Boolean(res.isError),
                 });
                 if (res.isError) {
-                  worker.postMessage({ type: "tool_result", id: callId, ok: false, error: `${toolName} failed: ${text}` });
+                  safePostMessage({ type: "tool_result", id: callId, ok: false, error: `${toolName} failed: ${text}` });
                 } else {
-                  worker.postMessage({
+                  safePostMessage({
                     type: "tool_result",
                     id: callId,
                     ok: true,
@@ -554,76 +597,82 @@ export class CodeModeManager {
               } catch (err) {
                 const durationMs = Date.now() - t0;
                 execution.calls.push({ tool: toolName, durationMs, isError: true });
-                worker.postMessage({
+                safePostMessage({
                   type: "tool_result",
                   id: callId,
                   ok: false,
                   error: redactSecrets(err instanceof Error ? err.message : String(err)),
                 });
               }
-            })();
+            })().finally(() => {
+              inFlightToolCalls.delete(callPromise);
+            });
+            inFlightToolCalls.add(callPromise);
             return;
           }
 
           if (payload.type === "done") {
             if (aborted) {
-              execution.status = "cancelled";
               execution.error = abortReason;
+              finishRun("cancelled");
             } else {
-              execution.status = "completed";
               execution.result = normalizeSerializable(payload.result);
+              finishRun("completed");
             }
-            finishRun();
             return;
           }
 
           if (payload.type === "error") {
             if (aborted || payload.cancelled === true) {
-              execution.status = "cancelled";
               execution.error = abortReason;
+              finishRun("cancelled");
             } else {
-              execution.status = "failed";
               execution.error = redactSecrets(
                 typeof payload.error === "string" ? payload.error : "Worker execution failed.",
               );
+              finishRun("failed");
             }
-            finishRun();
           }
         });
 
         worker.on("error", (err: unknown) => {
           if (aborted) {
-            execution.status = "cancelled";
             execution.error = abortReason;
+            finishRun("cancelled");
           } else {
-            execution.status = "failed";
             execution.error = redactSecrets(err instanceof Error ? err.message : String(err));
+            finishRun("failed");
           }
-          finishRun();
         });
 
         worker.on("exit", (code) => {
+          workerExited = true;
           if (!finished) {
             if (aborted) {
-              execution.status = "cancelled";
               execution.error = abortReason;
+              finishRun("cancelled");
             } else if (code !== 0) {
-              execution.status = "failed";
               execution.error = `Code Mode worker exited unexpectedly with code ${code}.`;
+              finishRun("failed");
             } else {
-              execution.status = "completed";
+              finishRun("completed");
             }
-            finishRun();
           }
         });
       });
 
-      if (execution.dryRun || execution.status !== "completed") {
+      if (execution.dryRun || finalStatus !== "completed") {
+        await drainInFlightToolCalls();
         await restoreRollbackSnapshots();
       }
+      execution.status = finalStatus;
     } finally {
+      if (execution.status === "running") {
+        execution.status = finalStatus;
+      }
       clearTimeout(scriptTimeout);
       if (forceKillTimer) clearTimeout(forceKillTimer);
+      workerExited = true;
       void worker.terminate();
       for (const w of [...execution.waiters]) w();
       execution.cleanupTimer = setTimeout(() => {

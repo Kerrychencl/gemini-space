@@ -13,6 +13,7 @@ export interface OAuthStoreOptions {
   refreshTokenGraceMs?: number;
   onFamilyRevoked?: (familyId: string) => void;
   onRevokeAll?: (revokedCount: number) => void;
+  database?: DatabaseHandle;
 }
 
 export interface RotateTokenPairResult {
@@ -81,6 +82,7 @@ export function generateTokenFamilyId(): string {
 
 export class SqliteOAuthStore {
   private readonly database: DatabaseHandle;
+  private readonly ownsDatabase: boolean;
   private readonly refreshTokenGraceSeconds: number;
   private readonly refreshTokenGraceMs: number;
   private readonly onFamilyRevoked?: (familyId: string) => void;
@@ -94,7 +96,8 @@ export class SqliteOAuthStore {
   private readonly getRefreshTokenStmt: StatementSync;
   private readonly deleteRefreshTokenStmt: StatementSync;
 
-  constructor(stateDir: string, graceOrOptions?: number | OAuthStoreOptions) {
+  constructor(stateDirOrDb: string | DatabaseHandle, graceOrOptions?: number | OAuthStoreOptions) {
+    let externalDb: DatabaseHandle | undefined;
     if (typeof graceOrOptions === "number") {
       this.refreshTokenGraceSeconds = Math.max(0, graceOrOptions);
       this.refreshTokenGraceMs = Math.max(0, Math.round(graceOrOptions * 1000));
@@ -103,11 +106,21 @@ export class SqliteOAuthStore {
       this.refreshTokenGraceSeconds = Math.floor(this.refreshTokenGraceMs / 1000);
       this.onFamilyRevoked = graceOrOptions.onFamilyRevoked;
       this.onRevokeAll = graceOrOptions.onRevokeAll;
+      externalDb = graceOrOptions.database;
     } else {
       this.refreshTokenGraceSeconds = 0;
       this.refreshTokenGraceMs = OAUTH_REFRESH_GRACE_MS;
     }
-    this.database = openDatabase(stateDir);
+    if (typeof stateDirOrDb !== "string") {
+      this.database = stateDirOrDb;
+      this.ownsDatabase = false;
+    } else if (externalDb) {
+      this.database = externalDb;
+      this.ownsDatabase = false;
+    } else {
+      this.database = openDatabase(stateDirOrDb);
+      this.ownsDatabase = true;
+    }
     this.getClientStmt = this.database.sqlite.prepare(
       "select client_json from oauth_clients where client_id = ?",
     );
@@ -467,7 +480,9 @@ export class SqliteOAuthStore {
   }
 
   close(): void {
-    this.database.close();
+    if (this.ownsDatabase) {
+      this.database.close();
+    }
   }
 
   private deleteExpiredTokens(nowSeconds: number): void {

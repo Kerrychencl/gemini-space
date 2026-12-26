@@ -105,8 +105,11 @@ interface HubServerEntry {
   client?: Client;
   transport?: StdioClientTransport;
   connectPromise?: Promise<void>;
+  cooldownUntilMs?: number;
   tools: CachedHubTool[];
 }
+
+const DEFAULT_HUB_FAILURE_COOLDOWN_MS = 15_000;
 
 export function buildSafeHubEnv(explicitEnv?: Record<string, string>): Record<string, string> {
   const safe: Record<string, string> = {};
@@ -254,6 +257,7 @@ export class McpHubManager {
     const entry = this.servers.get(id);
     if (!entry) return false;
     entry.config.enabled = enabled;
+    entry.cooldownUntilMs = undefined;
     if (!enabled) {
       await this.disconnectEntry(entry);
       entry.status = "disabled";
@@ -270,6 +274,7 @@ export class McpHubManager {
 
     const exposed: ExposedMcpTool[] = [];
     let hasEnabledCatalog = false;
+    const directEntries: HubServerEntry[] = [];
 
     for (const entry of this.servers.values()) {
       if (!entry.config.enabled) continue;
@@ -277,9 +282,14 @@ export class McpHubManager {
         hasEnabledCatalog = true;
         continue;
       }
-      // mode === "direct": connect lazily and expose namespaced tools
-      try {
-        await this.ensureConnected(entry);
+      directEntries.push(entry);
+    }
+
+    if (directEntries.length > 0) {
+      // mode === "direct": connect enabled servers in parallel so dead servers do not stack timeouts
+      await Promise.allSettled(directEntries.map((entry) => this.ensureConnected(entry)));
+      for (const entry of directEntries) {
+        if (entry.status !== "connected") continue;
         for (const tool of entry.tools) {
           exposed.push({
             name: `hub_${entry.config.id}__${tool.name}`,
@@ -287,8 +297,6 @@ export class McpHubManager {
             inputSchema: cleanGeminiToolSchema(tool.inputSchema),
           });
         }
-      } catch {
-        // Individual server failure must never bring down tools/list
       }
     }
 
@@ -626,6 +634,15 @@ export class McpHubManager {
     if (entry.connectPromise) {
       return entry.connectPromise;
     }
+    const nowMs = Date.now();
+    if (entry.cooldownUntilMs !== undefined && nowMs < entry.cooldownUntilMs) {
+      const remainingSec = Math.max(1, Math.ceil((entry.cooldownUntilMs - nowMs) / 1000));
+      throw new Error(
+        entry.lastError
+          ? `${entry.lastError} (retry cooldown ${remainingSec}s)`
+          : `MCP Hub server "${entry.config.id}" is in failure cooldown (${remainingSec}s remaining)`,
+      );
+    }
 
     entry.status = "connecting";
     entry.lastError = undefined;
@@ -657,6 +674,7 @@ export class McpHubManager {
         if (entry.transport === transport) {
           entry.client = undefined;
           entry.transport = undefined;
+          entry.tools = [];
           if (entry.config.enabled && !this.closing && entry.status === "connected") {
             entry.status = "disconnected";
           }
@@ -684,12 +702,14 @@ export class McpHubManager {
         }));
         entry.status = "connected";
         entry.lastError = undefined;
+        entry.cooldownUntilMs = undefined;
       } catch (err) {
         const rawErr = err instanceof Error ? err.message : String(err);
         const detail = stderrTail.trim() ? `${rawErr} (${stderrTail.trim().slice(0, 160)})` : rawErr;
         entry.lastError = redactSecrets(detail).slice(0, 240);
         entry.status = "error";
         entry.tools = [];
+        entry.cooldownUntilMs = Date.now() + DEFAULT_HUB_FAILURE_COOLDOWN_MS;
         await this.disconnectEntry(entry);
         throw new Error(entry.lastError);
       }
@@ -710,6 +730,7 @@ export class McpHubManager {
     const transport = entry.transport;
     entry.client = undefined;
     entry.transport = undefined;
+    entry.tools = [];
 
     if (transport?.stderr) {
       transport.stderr.removeAllListeners();

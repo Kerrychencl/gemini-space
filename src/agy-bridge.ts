@@ -713,15 +713,13 @@ export class AgyBridge {
     targetEntry.lastUsedAt = Date.now();
     const callStart = Date.now();
 
-    let resolvedWorkspaceForProfile = targetEntry.workspace;
-    if (typeof args.Workspace === "string" && args.Workspace.trim()) {
-      try {
-        resolvedWorkspaceForProfile = this.lookupWorkspaceProfile(args.Workspace.trim()).workspace;
-      } catch {
-        resolvedWorkspaceForProfile = targetEntry.workspace;
-      }
+    let resolvedWorkspace = targetEntry.workspace;
+    try {
+      resolvedWorkspace = this.resolveCallWorkspace(targetEntry, args.Workspace).workspace;
+    } catch {
+      resolvedWorkspace = targetEntry.workspace;
     }
-    const profileRejection = this.checkSecurityProfile(name, args, resolvedWorkspaceForProfile);
+    const profileRejection = this.checkSecurityProfile(name, args, resolvedWorkspace);
     if (profileRejection) {
       return {
         content: [{ type: "text", text: profileRejection }],
@@ -943,7 +941,7 @@ export class AgyBridge {
             checkpointStore: this.checkpointStore,
             checkpointId: callOptions?.checkpointId,
             onBeforeWrite: callOptions?.onBeforeWrite,
-            withFileWriteLock: (p, fn) => this.withFileWriteLock(p, fn),
+            withFileWriteLock: (p, fn) => this.withFileWriteLock(p, fn, wsCtx.workspace),
           });
           outText = res.content.map((c) => (c.type === "text" ? c.text : "")).join("\n");
           isError = Boolean(res.isError);
@@ -997,7 +995,7 @@ export class AgyBridge {
           }
           outText = await this.browserPreview.execute(args as PreviewWebArgs, {
             policy: callPolicy,
-            withFileWriteLock: (p, fn) => this.withFileWriteLock(p, fn),
+            withFileWriteLock: (p, fn) => this.withFileWriteLock(p, fn, wsCtx.workspace),
             onBeforeWrite: (committedPath) => {
               callOptions?.onBeforeWrite?.(committedPath);
               this.snapshotStore?.captureBeforeWrite({
@@ -1043,7 +1041,7 @@ export class AgyBridge {
     };
 
     if ((name === "write_file" || name === "edit_file" || name === "multi_edit") && typeof args.Path === "string" && args.Path.length > 0) {
-      return this.withFileWriteLock(args.Path, execute);
+      return this.withFileWriteLock(args.Path, execute, resolvedWorkspace);
     }
 
     return execute();
@@ -1095,8 +1093,12 @@ export class AgyBridge {
     return entry;
   }
 
-  withPathWriteLock<T>(rawPath: string, fn: () => Promise<T>): Promise<T> {
-    return this.withFileWriteLock(rawPath, fn);
+  withPathWriteLock<T>(
+    rawPath: string,
+    fn: () => Promise<T>,
+    workspaceRoot?: string,
+  ): Promise<T> {
+    return this.withFileWriteLock(rawPath, fn, workspaceRoot ?? this.config.workspace);
   }
 
   listRunningTasks(): RunningTaskSnapshot[] {
@@ -1139,8 +1141,20 @@ export class AgyBridge {
     return false;
   }
 
-  private async withFileWriteLock<T>(rawPath: string, fn: () => Promise<T>): Promise<T> {
-    const normalized = normalizeLockKey(rawPath, this.config.workspace);
+  private async withFileWriteLock<T>(
+    rawPath: string,
+    fn: () => Promise<T>,
+    workspaceRoot: string = this.config.workspace,
+  ): Promise<T> {
+    let lockPath = rawPath;
+    if (lockPath.startsWith("file://")) {
+      try {
+        lockPath = fileURLToPath(lockPath);
+      } catch {
+        // fall through to normalizeLockKey
+      }
+    }
+    const normalized = normalizeLockKey(lockPath, workspaceRoot);
     const prev = this.fileWriteLocks.get(normalized) ?? Promise.resolve();
     let release!: () => void;
     const gate = new Promise<void>((r) => {

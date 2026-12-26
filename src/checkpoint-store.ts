@@ -169,17 +169,26 @@ function pruneEmptyParents(startDir: string, stopRoot: string): void {
 
 export class CheckpointStore {
   private readonly database: DatabaseHandle;
+  private readonly ownsDatabase: boolean;
 
   constructor(
-    stateDir: string,
+    stateDirOrDb: string | DatabaseHandle,
     private readonly snapshotStore?: SnapshotStore,
     private readonly maxCheckpoints = DEFAULT_MAX_CHECKPOINTS,
   ) {
-    this.database = openDatabase(stateDir);
+    if (typeof stateDirOrDb === "string") {
+      this.database = openDatabase(stateDirOrDb);
+      this.ownsDatabase = true;
+    } else {
+      this.database = stateDirOrDb;
+      this.ownsDatabase = false;
+    }
   }
 
   close(): void {
-    this.database.close();
+    if (this.ownsDatabase) {
+      this.database.close();
+    }
   }
 
   captureCheckpoint(entry: {
