@@ -2117,6 +2117,7 @@ async function runGlobQuery(
   const includeHidden = shouldIncludeHidden(searchRoot, baseCwd, pattern);
 
   if (isFileTarget) {
+    if (isFastPathDenied(searchRoot)) return "(no files matched)";
     if (!matchesType(searchRoot)) return "(no files matched)";
     const rel = toPosixPath(path.relative(baseCwd, searchRoot)) || path.basename(searchRoot);
     const base = path.basename(searchRoot);
@@ -2163,8 +2164,19 @@ async function runGlobQuery(
     },
   });
 
-  if (walked.files.length > 0) {
-    return formatGlobWalkResult(walked, searchRoot, baseCwd, maxResults, query.sortBy);
+  const filteredWalkedFiles = walked.files.filter(
+    (f) => !isFastPathDenied(path.resolve(searchRoot, f)),
+  );
+  if (filteredWalkedFiles.length > 0) {
+    return formatGlobWalkResult(
+      filteredWalkedFiles.length === walked.files.length
+        ? walked
+        : { ...walked, files: filteredWalkedFiles },
+      searchRoot,
+      baseCwd,
+      maxResults,
+      query.sortBy,
+    );
   }
 
   if (walked.timedOut || walked.dirsTruncated) {
@@ -2193,9 +2205,14 @@ async function runGlobQuery(
         return fallback.match(relPosix, base);
       },
     });
-    if (fallbackWalked.files.length > 0) {
+    const filteredFallbackFiles = fallbackWalked.files.filter(
+      (f) => !isFastPathDenied(path.resolve(searchRoot, f)),
+    );
+    if (filteredFallbackFiles.length > 0) {
       return formatGlobWalkResult(
-        fallbackWalked,
+        filteredFallbackFiles.length === fallbackWalked.files.length
+          ? fallbackWalked
+          : { ...fallbackWalked, files: filteredFallbackFiles },
         searchRoot,
         baseCwd,
         maxResults,
@@ -2249,7 +2266,12 @@ async function runFuzzyQuery(
       ? (dirName: string) => globTargetsDir(rawGlob, dirName)
       : undefined;
   const walked = isFileTarget
-    ? { files: [searchRoot], truncated: false, timedOut: false, dirsTruncated: false }
+    ? {
+        files: isFastPathDenied(searchRoot) ? [] : [searchRoot],
+        truncated: false,
+        timedOut: false,
+        dirsTruncated: false,
+      }
     : await walkFiles(searchRoot, {
         maxFiles: 8000,
         includeHidden,
@@ -2289,11 +2311,12 @@ async function runFuzzyQuery(
   }
   // At the workspace root walkFiles already returned filtered, cwd-relative
   // POSIX paths. Rebuilding each path twice is costly across concurrent queries.
-  const candidates = !isFileTarget && searchRoot === baseCwd
+  const rawCandidates = !isFileTarget && searchRoot === baseCwd
     ? walked.files
     : walked.files
         .map((file) => relativeFile(baseCwd, path.resolve(searchRoot, file)))
         .filter((rel) => !isFileTarget || matchesCandidate(rel));
+  const candidates = rawCandidates.filter((rel) => !isFastPathDenied(resolvePath(rel, baseCwd)));
   const { matches, totalMatched } = rankFuzzyPaths(pattern, candidates, maxResults);
   const budgetHit = Boolean(walked.timedOut || walked.dirsTruncated);
   if (matches.length === 0) {

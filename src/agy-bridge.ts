@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { mkdirSync } from "node:fs";
 import { basename, dirname, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
 import {
   executeManageTask,
   executeRunCommand,
@@ -33,7 +34,15 @@ import type { HitlGate } from "./hitl-gate.js";
 import { commandPreview, logEvent, type LoggingConfig } from "./logger.js";
 import { describeActiveShell } from "./pty-provider.js";
 import { cleanGeminiToolSchema } from "./schema-clean.js";
-import { normalizeLockKey, redactSecrets, resolveSafePath, type PathGuardPolicy } from "./security.js";
+import {
+  isCaseInsensitivePlatform,
+  normalizeLockKey,
+  redactSecrets,
+  resolveCanonicalPath,
+  resolveSafePath,
+  stripExtendedPathPrefix,
+  type PathGuardPolicy,
+} from "./security.js";
 import type { CheckpointStore } from "./checkpoint-store.js";
 import { formatPlanText, PlanStore } from "./plan-store.js";
 import type { SnapshotStore } from "./snapshot-store.js";
@@ -541,13 +550,47 @@ export class AgyBridge {
 
   private isRootGovernanceFile(rawPath: string, workspaceRoot: string): boolean {
     if (!rawPath || !rawPath.trim()) return false;
-    const resolvedTarget = resolve(workspaceRoot, rawPath);
+    let candidatePath = rawPath.trim();
+    if (candidatePath.startsWith("file://")) {
+      try {
+        candidatePath = fileURLToPath(candidatePath);
+      } catch {
+        // fall through to path resolution
+      }
+    }
+    const resolvedTarget = resolve(workspaceRoot, candidatePath);
     const resolvedRoot = resolve(workspaceRoot);
-    const parent = normalizeLockKey(dirname(resolvedTarget), workspaceRoot);
-    const rootKey = normalizeLockKey(resolvedRoot, workspaceRoot);
-    if (parent !== rootKey) return false;
-    const base = basename(resolvedTarget).toLowerCase();
-    return base === "agents.md" || base === "claude.md";
+
+    let canonicalTarget = resolvedTarget;
+    try {
+      canonicalTarget = resolveCanonicalPath(resolvedTarget);
+    } catch {
+      canonicalTarget = resolvedTarget;
+    }
+
+    let canonicalRoot = resolvedRoot;
+    try {
+      canonicalRoot = resolveCanonicalPath(resolvedRoot);
+    } catch {
+      canonicalRoot = resolvedRoot;
+    }
+
+    const caseInsensitive = isCaseInsensitivePlatform();
+    const normalizePathKey = (p: string): string => {
+      const cleaned = resolve(stripExtendedPathPrefix(p));
+      return caseInsensitive ? cleaned.toLowerCase() : cleaned;
+    };
+
+    const isDirectRootGovernance = (targetPath: string, rootPath: string): boolean => {
+      if (normalizePathKey(dirname(targetPath)) !== normalizePathKey(rootPath)) return false;
+      const base = basename(targetPath).toLowerCase();
+      return base === "agents.md" || base === "claude.md";
+    };
+
+    return (
+      isDirectRootGovernance(canonicalTarget, canonicalRoot)
+      || isDirectRootGovernance(resolvedTarget, resolvedRoot)
+    );
   }
 
   private checkSecurityProfile(

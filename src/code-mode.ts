@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, statSync, unlinkSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { dirname } from "node:path";
 import { fileURLToPath } from "node:url";
 import { Worker } from "node:worker_threads";
@@ -380,11 +381,17 @@ export class CodeModeManager {
 
     const { url: workerUrl, isTs } = resolveWorkerEntry();
     const workerDir = dirname(fileURLToPath(workerUrl));
+    // Isolate worker env from parent secrets. Under tsx (dev/test), Node's os.tmpdir() on Windows
+    // evaluates `${SystemRoot}\temp` -> `undefined\temp` if TEMP/TMP are unset, so pass only tmpdir.
+    const workerEnv: Record<string, string> = isTs
+      ? { TEMP: tmpdir(), TMP: tmpdir(), TMPDIR: tmpdir() }
+      : {};
     // Note: Node --permission is enabled for compiled dist/code-mode-worker.js to restrict direct fs access
     // (tsx's TS loader requires fs hooks during `pnpm test`, so strong isolation in production relies on
     // compiled dist/ + Docker/OS boundaries).
     const worker = new Worker(workerUrl, {
       ...(isTs ? {} : { execArgv: ["--permission", `--allow-fs-read=${workerDir}`] }),
+      env: workerEnv,
       workerData: {
         code,
         allowFetch: this.allowFetch,

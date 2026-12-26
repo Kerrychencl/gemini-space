@@ -1,13 +1,17 @@
-import { createHash } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import {
+  type FileHandle,
   lstat,
   mkdir,
   open,
   readFile,
+  readlink,
+  realpath,
+  rename,
   stat,
-  writeFile,
+  unlink,
 } from "node:fs/promises";
-import { dirname, extname, isAbsolute, normalize } from "node:path";
+import { dirname, extname, isAbsolute, join, normalize, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { AgyToolExecutionError, formatAgyTimestamp } from "./agy-tool-schemas.js";
 import type { MultimodalConfig } from "./config.js";
@@ -475,13 +479,134 @@ export async function executeReadFile(
   return output;
 }
 
-async function writeInPlacePreservingMode(filePath: string, data: Buffer): Promise<void> {
-  const fh = await open(filePath, "r+");
+const WIN_RENAME_RETRY_CODES = new Set(["EPERM", "EBUSY", "EACCES"]);
+const WIN_RENAME_MAX_ATTEMPTS = 5;
+const UNSUPPORTED_SYNC_CODES = new Set(["EINVAL", "ENOTSUP", "EOPNOTSUPP", "ENOSYS"]);
+
+async function renameWithWindowsRetry(srcPath: string, destPath: string): Promise<void> {
+  const maxAttempts = process.platform === "win32" ? WIN_RENAME_MAX_ATTEMPTS : 1;
+  for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+    try {
+      await rename(srcPath, destPath);
+      return;
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException).code;
+      if (attempt < maxAttempts && code !== undefined && WIN_RENAME_RETRY_CODES.has(code)) {
+        await new Promise((done) => setTimeout(done, attempt * 20));
+        continue;
+      }
+      throw err;
+    }
+  }
+}
+
+async function writeAtomicPreservingMode(filePath: string, data: Buffer): Promise<void> {
+  let targetPath = filePath;
+  let preservedMode: number | null = null;
+
   try {
-    await fh.truncate(0);
-    await fh.write(data, 0, data.length, 0);
+    const lst = await lstat(filePath);
+    if (lst.isSymbolicLink()) {
+      try {
+        targetPath = await realpath(filePath);
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException).code === "ENOENT") {
+          const linkTarget = await readlink(filePath);
+          targetPath = resolve(dirname(filePath), linkTarget);
+        } else {
+          throw err;
+        }
+      }
+      try {
+        const targetStat = await stat(targetPath);
+        if (targetStat.isDirectory()) {
+          throw Object.assign(
+            new Error(`EISDIR: illegal operation on a directory, open '${targetPath}'`),
+            { code: "EISDIR" },
+          );
+        }
+        preservedMode = targetStat.mode & 0o7777;
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException).code !== "ENOENT") {
+          throw err;
+        }
+      }
+    } else {
+      if (lst.isDirectory()) {
+        throw Object.assign(
+          new Error(`EISDIR: illegal operation on a directory, open '${targetPath}'`),
+          { code: "EISDIR" },
+        );
+      }
+      preservedMode = lst.mode & 0o7777;
+    }
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code !== "ENOENT") {
+      throw err;
+    }
+  }
+
+  const tmpPath = join(
+    dirname(targetPath),
+    `.devspace-tmp-${process.pid}-${randomBytes(6).toString("hex")}`,
+  );
+  let tmpCreated = false;
+  let renamed = false;
+
+  try {
+    let fh: FileHandle | null = await open(tmpPath, "wx", 0o666);
+    tmpCreated = true;
+    try {
+      let offset = 0;
+      while (offset < data.length) {
+        const { bytesWritten } = await fh.write(data, offset, data.length - offset, offset);
+        if (bytesWritten <= 0) {
+          throw new Error(`short write while writing temporary file for ${targetPath}`);
+        }
+        offset += bytesWritten;
+      }
+
+      try {
+        await fh.datasync();
+      } catch (syncErr) {
+        const syncCode = (syncErr as NodeJS.ErrnoException).code;
+        if (syncCode !== undefined && UNSUPPORTED_SYNC_CODES.has(syncCode)) {
+          try {
+            await fh.sync();
+          } catch (fullSyncErr) {
+            const fullCode = (fullSyncErr as NodeJS.ErrnoException).code;
+            if (fullCode === undefined || !UNSUPPORTED_SYNC_CODES.has(fullCode)) {
+              throw fullSyncErr;
+            }
+          }
+        } else {
+          throw syncErr;
+        }
+      }
+
+      if (preservedMode !== null && process.platform !== "win32") {
+        try {
+          await fh.chmod(preservedMode);
+        } catch {
+          // Best-effort mode preservation on filesystems that disallow fchmod
+        }
+      }
+
+      const handleToClose = fh;
+      fh = null;
+      await handleToClose.close();
+    } finally {
+      if (fh !== null) {
+        await fh.close().catch(() => {});
+      }
+    }
+
+    await renameWithWindowsRetry(tmpPath, targetPath);
+    renamed = true;
   } finally {
-    await fh.close();
+    if (tmpCreated && !renamed) {
+      await unlink(tmpPath).catch(() => {});
+    }
   }
 }
 
@@ -555,11 +680,11 @@ export async function executeWriteFile(
             existingBytes.length > 0 && existingBytes[existingBytes.length - 1] !== 0x0a ? "\n" : "";
           const merged = Buffer.concat([existingBytes, Buffer.from(prefix + content, "utf8")]);
           options.onBeforeWrite?.(cleanPath);
-          await writeInPlacePreservingMode(cleanPath, merged);
+          await writeAtomicPreservingMode(cleanPath, merged);
         }
       } else {
         options.onBeforeWrite?.(cleanPath);
-        await writeInPlacePreservingMode(cleanPath, Buffer.from(content, "utf8"));
+        await writeAtomicPreservingMode(cleanPath, Buffer.from(content, "utf8"));
       }
     } catch (err) {
       if (err instanceof AgyToolExecutionError) throw err;
@@ -572,7 +697,7 @@ export async function executeWriteFile(
   } else {
     try {
       options.onBeforeWrite?.(cleanPath);
-      await writeFile(cleanPath, Buffer.from(content, "utf8"));
+      await writeAtomicPreservingMode(cleanPath, Buffer.from(content, "utf8"));
     } catch (err) {
       if (err instanceof AgyToolExecutionError) throw err;
       const code = (err as NodeJS.ErrnoException).code;
@@ -1211,7 +1336,7 @@ export async function executeEditFile(
 
   try {
     options.onBeforeWrite?.(cleanPath);
-    await writeInPlacePreservingMode(cleanPath, decoded.encode(out));
+    await writeAtomicPreservingMode(cleanPath, decoded.encode(out));
   } catch (err) {
     if (err instanceof AgyToolExecutionError) throw err;
     const code = (err as NodeJS.ErrnoException).code;
@@ -1404,7 +1529,7 @@ export async function executeMultiEditFile(
 
   try {
     options.onBeforeWrite?.(cleanPath);
-    await writeInPlacePreservingMode(cleanPath, finalBytes);
+    await writeAtomicPreservingMode(cleanPath, finalBytes);
   } catch (err) {
     if (err instanceof AgyToolExecutionError) throw err;
     const code = (err as NodeJS.ErrnoException).code;
