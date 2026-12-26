@@ -58,6 +58,7 @@ const MAX_OUTPUT_CHARS = 8_000;
 
 export class ActivityStore {
   private readonly database: DatabaseHandle;
+  private readonly ownsDatabase: boolean;
   private readonly insertStmt: StatementSync;
   private readonly pruneStmt: StatementSync;
   private readonly listSessionsStmt: StatementSync;
@@ -66,10 +67,16 @@ export class ActivityStore {
   private insertCount = 0;
 
   constructor(
-    stateDir: string,
+    stateDirOrDb: string | DatabaseHandle,
     private readonly maxCalls = 500,
   ) {
-    this.database = openDatabase(stateDir);
+    if (typeof stateDirOrDb === "string") {
+      this.database = openDatabase(stateDirOrDb);
+      this.ownsDatabase = true;
+    } else {
+      this.database = stateDirOrDb;
+      this.ownsDatabase = false;
+    }
     this.insertStmt = this.database.sqlite.prepare(
       `insert into mcp_activity_calls
         (created_at, mcp_session_id, tool, args_json, output_preview, output_bytes, duration_ms, is_error)
@@ -270,6 +277,8 @@ export class ActivityStore {
   }
 
   close(): void {
-    this.database.close();
+    if (this.ownsDatabase) {
+      this.database.close();
+    }
   }
 }

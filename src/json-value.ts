@@ -29,64 +29,71 @@ export function isErrorValue<T>(value: T): value is T & Error {
   return value instanceof Error;
 }
 
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  if (value === null || typeof value !== "object" || Array.isArray(value)) return false;
+  const proto = Object.getPrototypeOf(value);
+  return proto === Object.prototype || proto === null;
+}
+
 export function isJsonValue<T>(value: T): value is T & JsonValue {
-  return jsonValueSchema.safeParse(value).success;
+  if (value === null) return true;
+  const kind = typeof value;
+  if (kind === "string" || kind === "boolean") return true;
+  if (kind === "number") return Number.isFinite(value);
+  if (Array.isArray(value)) return value.every((item) => isJsonValue(item));
+  if (isPlainObject(value)) {
+    for (const v of Object.values(value)) {
+      if (!isJsonValue(v)) return false;
+    }
+    return true;
+  }
+  return false;
 }
 
 export function isJsonObject<T>(value: T): value is T & JsonObject {
-  return jsonObjectSchema.safeParse(value).success;
+  if (!isPlainObject(value)) return false;
+  for (const v of Object.values(value)) {
+    if (!isJsonValue(v)) return false;
+  }
+  return true;
 }
 
 export function isJsonString<T>(value: T): value is T & string {
-  return z.string().safeParse(value).success;
+  return typeof value === "string";
 }
 
 export function isJsonNumber<T>(value: T): value is T & number {
-  return z.number().safeParse(value).success;
+  return typeof value === "number" && Number.isFinite(value);
 }
 
 /** Any JavaScript number, including the NaN and ±Infinity values that `isJsonNumber` rejects. */
 export function isNumberValue<T>(value: T): value is T & number {
-  return isJsonNumber(value) || Number.isNaN(value) || value === Infinity || value === -Infinity;
+  return typeof value === "number";
 }
 
 export function isJsonBoolean<T>(value: T): value is T & boolean {
-  return z.boolean().safeParse(value).success;
+  return typeof value === "boolean";
 }
 
 export function isBigintValue<T>(value: T): value is T & bigint {
-  return z.bigint().safeParse(value).success;
+  return typeof value === "bigint";
 }
 
 export function isSymbolValue<T>(value: T): value is T & symbol {
-  return z.symbol().safeParse(value).success;
+  return typeof value === "symbol";
 }
 
 export function isFunctionValue(value: WireInput): value is (...args: never[]) => void {
-  return z.function().safeParse(value).success;
+  return typeof value === "function";
 }
 
 /** Same labels as `typeof`, for log and error text after a value has been classified. */
 export function jsonKind(value: WireInput): string {
-  if (value === undefined) return "undefined";
-
-  if (isJsonString(value)) return "string";
-
-  if (isNumberValue(value)) return "number";
-
-  if (isJsonBoolean(value)) return "boolean";
-
-  if (isBigintValue(value)) return "bigint";
-
-  if (isSymbolValue(value)) return "symbol";
-
-  if (isFunctionValue(value)) return "function";
-
-  return "object";
+  return typeof value;
 }
 
 export function isObjectValue<T>(value: T): value is T & object {
-  return value !== null && value !== undefined && Object(value) === value && !z.function().safeParse(value).success;
+  return value !== null && typeof value === "object";
 }
 
 export function parseJsonValue(value: string): JsonValue {
@@ -111,9 +118,7 @@ export function optionalField<K extends string, V>(
 }
 
 export function jsonObject(value: {} | null | undefined, label: string): JsonObject {
-  const parsed = jsonObjectSchema.safeParse(value);
+  if (!isJsonObject(value)) throw new TypeError(`${label} must be a JSON object.`);
 
-  if (!parsed.success) throw new TypeError(`${label} must be a JSON object.`);
-
-  return parsed.data;
+  return value;
 }

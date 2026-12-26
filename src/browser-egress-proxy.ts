@@ -582,10 +582,13 @@ export class BrowserEgressProxy {
 
     upstream.once("connect", () => {
       const pathAndQuery = `${decision.url.pathname}${decision.url.search}`;
-      const headerLines: string[] = [`${req.method ?? "GET"} ${pathAndQuery} HTTP/${req.httpVersion}`];
+      const headerLines: string[] = [
+        `${req.method ?? "GET"} ${pathAndQuery} HTTP/${req.httpVersion}`,
+        `Host: ${decision.url.host}`,
+      ];
       for (const [k, v] of Object.entries(req.headers)) {
         const lower = k.toLowerCase();
-        if (lower === "proxy-connection" || lower === "proxy-authorization") continue;
+        if (lower === "host" || lower === "proxy-connection" || lower === "proxy-authorization") continue;
         if (Array.isArray(v)) {
           for (const item of v) headerLines.push(`${k}: ${item}`);
         } else if (v !== undefined) {
@@ -606,7 +609,9 @@ export class BrowserEgressProxy {
     };
     upstream.on("timeout", teardown);
     upstream.on("error", teardown);
+    upstream.on("close", teardown);
     clientSocket.on("error", teardown);
+    clientSocket.on("close", teardown);
   }
 
   async close(): Promise<void> {

@@ -54,17 +54,26 @@ function isBinaryBuffer(buf: Buffer): boolean {
 
 export class SnapshotStore {
   private readonly database: DatabaseHandle;
+  private readonly ownsDatabase: boolean;
 
   constructor(
-    stateDir: string,
+    stateDirOrDb: string | DatabaseHandle,
     private readonly maxCount = DEFAULT_MAX_SNAPSHOTS,
     private readonly maxTotalBytes = DEFAULT_MAX_SNAPSHOT_TOTAL_BYTES,
   ) {
-    this.database = openDatabase(stateDir);
+    if (typeof stateDirOrDb === "string") {
+      this.database = openDatabase(stateDirOrDb);
+      this.ownsDatabase = true;
+    } else {
+      this.database = stateDirOrDb;
+      this.ownsDatabase = false;
+    }
   }
 
   close(): void {
-    this.database.close();
+    if (this.ownsDatabase) {
+      this.database.close();
+    }
   }
 
   /**

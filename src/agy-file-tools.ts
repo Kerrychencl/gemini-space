@@ -21,6 +21,7 @@ import {
   detectRedactContextForPath,
   getRuntimeSecretVersion,
   redactSecrets,
+  resolveCanonicalPath,
   resolveSafePath,
   type PathGuardPolicy,
   type RedactContext,
@@ -58,6 +59,23 @@ export function clearReadFileCache(): void {
   readFileLruCache.clear();
   readFileCacheHits = 0;
   readFileCacheMisses = 0;
+}
+
+export function invalidateReadFileCache(filePath: string): void {
+  if (!filePath || readFileLruCache.size === 0) return;
+  const candidates = new Set<string>([filePath, resolve(filePath)]);
+  try {
+    candidates.add(resolveCanonicalPath(filePath));
+  } catch {
+    // best-effort canonical resolution
+  }
+  for (const key of readFileLruCache.keys()) {
+    const sepIdx = key.indexOf("\0");
+    const keyPath = sepIdx === -1 ? key : key.slice(0, sepIdx);
+    if (candidates.has(keyPath)) {
+      readFileLruCache.delete(key);
+    }
+  }
 }
 
 function setReadFileCacheEntry(key: string, value: FileToolExecutionOutput): void {
@@ -407,7 +425,7 @@ export async function executeReadFile(
   const canCacheText = st.size <= READ_FILE_CACHE_MAX_BYTES;
   const redactContext = detectRedactContextForPath(resolvedPath);
   const cacheKey = canCacheText
-    ? `${resolvedPath}\0${st.mtimeMs}\0${st.size}\0${startLineArg ?? ""}\0${endLineArg ?? ""}\0${byteOffsetArg ?? ""}\0${getRuntimeSecretVersion()}`
+    ? `${resolvedPath}\0${st.ino}\0${st.ctimeMs}\0${st.mtimeMs}\0${st.size}\0${startLineArg ?? ""}\0${endLineArg ?? ""}\0${byteOffsetArg ?? ""}\0${getRuntimeSecretVersion()}`
     : null;
   if (cacheKey && readFileLruCache.has(cacheKey)) {
     const cached = readFileLruCache.get(cacheKey)!;
@@ -706,6 +724,11 @@ export async function executeWriteFile(
       }
       throw new AgyToolExecutionError((err as Error).message);
     }
+  }
+
+  invalidateReadFileCache(cleanPath);
+  if (rawPath && rawPath !== cleanPath) {
+    invalidateReadFileCache(rawPath);
   }
 
   return {
@@ -1346,6 +1369,8 @@ export async function executeEditFile(
     throw new AgyToolExecutionError((err as Error).message);
   }
 
+  invalidateReadFileCache(cleanPath);
+
   if (multi) {
     const editNoun = activeSpecs.length === 1 ? "edit" : "edits";
     const replacementNoun = totalReplacements === 1 ? "replacement" : "replacements";
@@ -1538,6 +1563,8 @@ export async function executeMultiEditFile(
     }
     throw new AgyToolExecutionError((err as Error).message);
   }
+
+  invalidateReadFileCache(cleanPath);
 
   const completed = formatAgyTimestamp();
   const noun = spans.length === 1 ? "replacement" : "replacements";

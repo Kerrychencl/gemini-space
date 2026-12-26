@@ -315,7 +315,7 @@ export async function executeFastTool(
       runWithFastFsSecurity(fsSecCtx, () => runBatchSearch(args as unknown as BatchSearchInput)),
     );
     return {
-      content: [{ type: "text", text: redactSecrets(res.text) }],
+      content: [{ type: "text", text: redactSecrets(res.text, "output") }],
       ...(res.isError ? { isError: true } : {}),
     };
   }
@@ -331,7 +331,7 @@ export async function executeFastTool(
       runQuickOutline(args as unknown as QuickOutlineInput),
     );
     return {
-      content: [{ type: "text", text: redactSecrets(res.text) }],
+      content: [{ type: "text", text: redactSecrets(res.text, "output") }],
       ...(res.isError ? { isError: true } : {}),
     };
   }
@@ -366,7 +366,7 @@ export async function executeFastTool(
       runReadSlices(args as unknown as ReadSlicesInput),
     );
     return {
-      content: [{ type: "text", text: redactSecrets(res.text) }],
+      content: [{ type: "text", text: redactSecrets(res.text, "output") }],
       ...(res.isError ? { isError: true } : {}),
     };
   }
@@ -611,7 +611,7 @@ export async function executeFastTool(
       });
 
   return {
-    content: [{ type: "text", text: redactSecrets(res.text) }],
+    content: [{ type: "text", text: redactSecrets(res.text, "output") }],
     ...(res.isError ? { isError: true } : {}),
   };
 }

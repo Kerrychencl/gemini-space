@@ -311,6 +311,39 @@ export async function executeRunCommand(
   ctx.tasksByStep.set(stepIndex, record);
 
   const MAX_IN_MEMORY_OUTPUT_BYTES = 16 * 1024 * 1024; // 16 MiB cap to prevent OOM on runaway logs
+  const MAX_COMPLETED_TASK_TAIL_BYTES = 16 * 1024; // 16 KiB tail retained after delivery
+  const MAX_RETAINED_COMPLETED_TASKS = 8;
+  const MAX_RETAINED_COMPLETED_BYTES = 256 * 1024; // 256 KiB total cap across completed tasks
+
+  const trimRecordToTail = (rec: ManagedTaskRecord) => {
+    if (rec.cleanByteLength <= MAX_COMPLETED_TASK_TAIL_BYTES) return;
+    const combined = Buffer.concat(rec.cleanChunks);
+    const tail = Buffer.from(combined.subarray(combined.length - MAX_COMPLETED_TASK_TAIL_BYTES));
+    rec.cleanChunks = [tail];
+    rec.cleanByteLength = tail.length;
+  };
+
+  const pruneCompletedBuffers = (preserveStepIndex?: number) => {
+    const completed: ManagedTaskRecord[] = [];
+    let totalBytes = 0;
+    for (const rec of ctx.tasksByStep.values()) {
+      if (rec.status === "RUNNING" || rec.cleanByteLength === 0) continue;
+      if (rec.stepIndex === preserveStepIndex) continue;
+      completed.push(rec);
+      totalBytes += rec.cleanByteLength;
+    }
+    completed.sort((a, b) => a.stepIndex - b.stepIndex);
+    let remainingCount = completed.length;
+    for (const rec of completed) {
+      if (remainingCount <= MAX_RETAINED_COMPLETED_TASKS && totalBytes <= MAX_RETAINED_COMPLETED_BYTES) {
+        break;
+      }
+      totalBytes -= rec.cleanByteLength;
+      rec.cleanChunks = [];
+      rec.cleanByteLength = 0;
+      remainingCount -= 1;
+    }
+  };
   const onChunk = (chunk: Buffer) => {
     const cleaned = stripAnsiAndDecode(chunk);
     if (cleaned.length === 0) return;
@@ -387,6 +420,10 @@ export async function executeRunCommand(
       }
 
       logStream.end();
+      if (record.status === "CANCELED") {
+        trimRecordToTail(record);
+      }
+      pruneCompletedBuffers(record.stepIndex);
       for (const w of [...record.waiters]) w();
       record.waiters.clear();
       resolveExit();
@@ -403,10 +440,15 @@ export async function executeRunCommand(
   ]);
 
   if (finishedInTime) {
+    record.fullResultDeliveredViaStatus = true;
     if (record.status === "CANCELED") {
+      trimRecordToTail(record);
+      pruneCompletedBuffers(record.stepIndex);
       return { text: "Tool execution was canceled", isError: true };
     }
     const cleanOut = redactSecrets(Buffer.concat(record.cleanChunks).toString("utf8"), "output");
+    trimRecordToTail(record);
+    pruneCompletedBuffers(record.stepIndex);
     const finalOut = useCompact
       ? formatCompactedOutput(cleanOut, commandLine, record.exitCode)
       : cleanOut;
@@ -581,6 +623,12 @@ export async function executeManageTask(
       record.fullResultDeliveredViaStatus = true;
       ctx.markNoticeDelivered(record.taskId);
       const cleanOut = redactSecrets(Buffer.concat(record.cleanChunks).toString("utf8"), "output");
+      if (record.cleanByteLength > 16 * 1024) {
+        const combined = Buffer.concat(record.cleanChunks);
+        const tail = Buffer.from(combined.subarray(combined.length - 16 * 1024));
+        record.cleanChunks = [tail];
+        record.cleanByteLength = tail.length;
+      }
       const rawBody = formatCompletedCommandBody(record.exitCode, cleanOut);
       const truncatedBody = truncateAndPersistOutput(rawBody, record.stepOutputPath);
       return {

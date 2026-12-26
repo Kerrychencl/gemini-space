@@ -651,17 +651,28 @@ const BASE_SECRET_PATTERNS: ReadonlyArray<{ type: string; regex: RegExp; replace
 // Applied only in "config" and "output" contexts (never "source") to catch
 // KEY=value / "key": "value" secrets without false positives on source code.
 const CONTEXTUAL_KV_SECRET_RE =
-  /(?<![A-Za-z0-9_])(["']?[A-Za-z0-9_-]*(?:SECRET|TOKEN|PASSWORD|PASSWD|API_?KEY|PRIVATE_?KEY|ACCESS_?KEY|AUTH_?KEY)["']?)(\s*[:=]\s*["']?)([^\s"'`<>#;,\r\n]{16,})(["']?)/gi;
+  /(?<![A-Za-z0-9_])(["']?[A-Za-z0-9_-]*(?:SECRET|TOKEN|PASSWORD|PASSWD|API_?KEY|PRIVATE_?KEY|ACCESS_?KEY|AUTH_?KEY)[A-Za-z0-9_-]*["']?)(\s*[:=]\s*["']?)([^\s"'`<>#;,\r\n]{16,})(["']?)/gi;
 
 function isBenignKvValue(val: string): boolean {
   const trimmed = val.trim();
   if (!trimmed) return true;
   if (trimmed.startsWith("[REDACTED:")) return true;
-  if (trimmed.startsWith("http://") || trimmed.startsWith("https://")) return true;
+  if (trimmed.startsWith("http://") || trimmed.startsWith("https://")) {
+    const afterScheme = trimmed.slice(trimmed.indexOf("://") + 3);
+    const authorityEnd = afterScheme.search(/[/?#]/);
+    const authority = authorityEnd === -1 ? afterScheme : afterScheme.slice(0, authorityEnd);
+    return !authority.includes("@");
+  }
   if (trimmed.startsWith("/") || trimmed.startsWith("./") || trimmed.startsWith("../")) return true;
-  if (trimmed.startsWith("${") || trimmed.startsWith("$")) return true;
+  if (trimmed.startsWith("$")) {
+    return /^\$(?:[A-Z_][A-Z0-9_]*|\{[A-Z_][A-Z0-9_]*(?::[-+?][^}]*)?\})$/i.test(trimmed);
+  }
   return false;
 }
+
+const CONTEXTUAL_URL_CREDENTIALS_RE =
+  /\b((?:https?|wss?|ftp|postgres(?:ql)?|mysql|redis|mongodb(?:\+srv)?):\/\/)([^\s:@/?#"'`<>]+:[^\s@/?#"'`<>]+@)/gi;
+const URL_CREDENTIALS_PLACEHOLDER = `${"["}REDACTED:URL_CREDENTIALS]`;
 
 /**
  * Redacts high-confidence secrets from tool outputs, logs, and SQLite records
@@ -693,6 +704,10 @@ export function redactSecrets(text: string, context: RedactContext = "source"): 
         if (isBenignKvValue(value)) return full;
         return `${key}${sepPart}[REDACTED:SECRET_VALUE]${quoteClose}`;
       },
+    );
+    result = result.replace(
+      CONTEXTUAL_URL_CREDENTIALS_RE,
+      (_full, scheme: string) => `${scheme}${URL_CREDENTIALS_PLACEHOLDER}@`,
     );
   }
 

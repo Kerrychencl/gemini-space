@@ -36,6 +36,7 @@ export interface DiagnosticRunResult {
   rawOutputPath?: string;
 }
 
+export const MAX_DIAGNOSTIC_OUTPUT_BYTES = 4 * 1024 * 1024; // 4 MiB hard cap
 const MAX_MESSAGE_LEN = 200;
 const SEVERITY_RANK: Record<DiagnosticSeverity, number> = {
   error: 0,
@@ -44,7 +45,7 @@ const SEVERITY_RANK: Record<DiagnosticSeverity, number> = {
 };
 
 function clampMessage(msg: string): string {
-  const clean = redactSecrets(msg).replace(/\s+/g, " ").trim();
+  const clean = redactSecrets(msg, "output").replace(/\s+/g, " ").trim();
   return clean.length > MAX_MESSAGE_LEN ? `${clean.slice(0, MAX_MESSAGE_LEN - 3)}...` : clean;
 }
 
@@ -331,6 +332,8 @@ export async function executeRunDiagnostics(
   let timedOut = false;
   let exitCode = 0;
   const chunks: Buffer[] = [];
+  let collectedBytes = 0;
+  let outputCapped = false;
   let spawnError: Error | null = null;
 
   await new Promise<void>((resolveRun) => {
@@ -355,7 +358,19 @@ export async function executeRunDiagnostics(
     timer.unref();
 
     handle.onData((chunk) => {
-      chunks.push(chunk);
+      if (collectedBytes >= MAX_DIAGNOSTIC_OUTPUT_BYTES) {
+        outputCapped = true;
+        return;
+      }
+      const remaining = MAX_DIAGNOSTIC_OUTPUT_BYTES - collectedBytes;
+      if (chunk.length > remaining) {
+        chunks.push(chunk.subarray(0, remaining));
+        collectedBytes += remaining;
+        outputCapped = true;
+      } else {
+        chunks.push(chunk);
+        collectedBytes += chunk.length;
+      }
     });
     handle.onError((err) => {
       spawnError = err;
@@ -380,9 +395,12 @@ export async function executeRunDiagnostics(
   }
 
   const durationMs = Date.now() - startedAt;
-  const cleanOutput = redactSecrets(stripAnsiAndDecode(Buffer.concat(chunks)), "output");
+  const rawCleanOutput = redactSecrets(stripAnsiAndDecode(Buffer.concat(chunks)), "output");
+  const cleanOutput = outputCapped
+    ? `${rawCleanOutput}\n[output truncated at ${MAX_DIAGNOSTIC_OUTPUT_BYTES} bytes]`
+    : rawCleanOutput;
   const allIssues = dedupeAndSortIssues(parseDiagnosticOutput(profile.parser, cleanOutput));
-  const truncated = allIssues.length > maxIssues;
+  const truncated = allIssues.length > maxIssues || outputCapped;
   const issues = truncated ? allIssues.slice(0, maxIssues) : allIssues;
 
   let rawOutputPath: string | undefined;

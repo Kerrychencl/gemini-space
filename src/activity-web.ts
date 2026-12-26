@@ -1,5 +1,5 @@
 import { randomBytes, timingSafeEqual } from "node:crypto";
-import express, { type Request, type Response, type Router } from "express";
+import express, { type NextFunction, type Request, type Response, type Router } from "express";
 import type { ActivityStore, BottleneckStats } from "./activity-store.js";
 import type { RunningTaskSnapshot } from "./agy-bridge.js";
 import { SECURITY_PROFILES, TOOL_POLICIES, type SecurityProfile, type ToolPolicy } from "./config-schema.js";
@@ -12,6 +12,7 @@ import type { PlanStore, SessionPlan } from "./plan-store.js";
 import type { FileSnapshotMeta, SnapshotStore } from "./snapshot-store.js";
 
 export const WORKSPACE_WEB_PATH = "/web";
+export const DEFAULT_MAX_WEB_SESSIONS = 256;
 const SESSION_COOKIE = "devspace_web_session";
 const SESSION_TTL_MS = 12 * 60 * 60 * 1_000;
 const LOGIN_WINDOW_MS = 15 * 60 * 1_000;
@@ -48,6 +49,8 @@ export interface ActivityWebOptions {
   setToolPolicy?: (tool: string, policy: ToolPolicy | "default" | null) => void;
   listKnownTools?: () => string[];
   trustProxy?: TrustProxyMode;
+  maxWebSessions?: number;
+  sessionTtlMs?: number;
 }
 
 export type ActivityWebRouter = Router & { close: () => void };
@@ -80,7 +83,11 @@ export function createActivityWebRouter(options: ActivityWebOptions): ActivityWe
     setToolPolicy,
     listKnownTools,
     trustProxy,
+    maxWebSessions,
+    sessionTtlMs,
   } = options;
+  const effectiveMaxWebSessions = Math.max(1, Math.floor(maxWebSessions ?? DEFAULT_MAX_WEB_SESSIONS));
+  const effectiveSessionTtlMs = Math.max(1, Math.floor(sessionTtlMs ?? SESSION_TTL_MS));
   const publicBaseHost = (() => {
     if (!publicBaseUrl) return undefined;
     try {
@@ -226,15 +233,41 @@ export function createActivityWebRouter(options: ActivityWebOptions): ActivityWe
     next();
   });
 
+  const pruneWebSessions = (now: number): void => {
+    for (const [token, expiresAt] of webSessions) {
+      if (expiresAt <= now) {
+        webSessions.delete(token);
+      }
+    }
+  };
+
   const isAuthenticated = (req: Request): boolean => {
+    const now = Date.now();
+    pruneWebSessions(now);
     const token = parseCookie(req.header("cookie"), SESSION_COOKIE);
     if (!token) return false;
     const expiresAt = webSessions.get(token);
-    if (!expiresAt || expiresAt < Date.now()) {
+    if (!expiresAt || expiresAt <= now) {
       webSessions.delete(token);
       return false;
     }
     return true;
+  };
+
+  const requireAuth = (req: Request, res: Response, next: NextFunction): void => {
+    if (!isAuthenticated(req)) {
+      res.status(401).json({ error: "Unauthorized" });
+      return;
+    }
+    next();
+  };
+
+  const requireSameOrigin = (req: Request, res: Response, next: NextFunction): void => {
+    if (!isSameOriginRequest(req, publicBaseHost)) {
+      res.status(403).json({ error: "Cross-origin request rejected" });
+      return;
+    }
+    next();
   };
 
   router.post("/login", (req, res) => {
@@ -289,21 +322,23 @@ export function createActivityWebRouter(options: ActivityWebOptions): ActivityWe
       return;
     }
 
+    pruneWebSessions(now);
+    while (webSessions.size >= effectiveMaxWebSessions) {
+      const oldestToken = webSessions.keys().next().value;
+      if (oldestToken === undefined) break;
+      webSessions.delete(oldestToken);
+    }
     const sessionToken = randomBytes(32).toString("base64url");
-    webSessions.set(sessionToken, now + SESSION_TTL_MS);
+    webSessions.set(sessionToken, now + effectiveSessionTtlMs);
     const secureAttr = isHttpsRequest(req) ? "; Secure" : "";
     res.setHeader(
       "Set-Cookie",
-      `${SESSION_COOKIE}=${sessionToken}; HttpOnly; SameSite=Strict; Path=${WORKSPACE_WEB_PATH}; Max-Age=${Math.floor(SESSION_TTL_MS / 1000)}${secureAttr}`,
+      `${SESSION_COOKIE}=${sessionToken}; HttpOnly; SameSite=Strict; Path=${WORKSPACE_WEB_PATH}; Max-Age=${Math.floor(effectiveSessionTtlMs / 1000)}${secureAttr}`,
     );
     res.redirect(303, `${WORKSPACE_WEB_PATH}/`);
   });
 
-  router.post("/logout", (req, res) => {
-    if (!isSameOriginRequest(req, publicBaseHost)) {
-      res.status(403).json({ error: "Cross-origin request rejected" });
-      return;
-    }
+  router.post("/logout", requireSameOrigin, (req, res) => {
     const token = parseCookie(req.header("cookie"), SESSION_COOKIE);
     if (token) webSessions.delete(token);
     res.setHeader(
@@ -313,11 +348,7 @@ export function createActivityWebRouter(options: ActivityWebOptions): ActivityWe
     res.redirect(303, `${WORKSPACE_WEB_PATH}/`);
   });
 
-  router.get("/api/events", (req, res) => {
-    if (!isAuthenticated(req)) {
-      res.status(401).json({ error: "Unauthorized" });
-      return;
-    }
+  router.get("/api/events", requireAuth, (req, res) => {
     if (closed) {
       res.status(503).json({ error: "Server closing" });
       return;
@@ -344,22 +375,14 @@ export function createActivityWebRouter(options: ActivityWebOptions): ActivityWe
     ensureSseTimers();
   });
 
-  router.get("/api/plans", (req, res) => {
-    if (!isAuthenticated(req)) {
-      res.status(401).json({ error: "Unauthorized" });
-      return;
-    }
+  router.get("/api/plans", requireAuth, (_req, res) => {
     res.json({
       ok: true,
       plans: planStore ? planStore.listActive() : [],
     });
   });
 
-  router.get("/api/calls", (req, res) => {
-    if (!isAuthenticated(req)) {
-      res.status(401).json({ error: "Unauthorized" });
-      return;
-    }
+  router.get("/api/calls", requireAuth, (req, res) => {
     const sessionFilter = typeof req.query.session === "string" && req.query.session
       ? req.query.session
       : undefined;
@@ -370,30 +393,18 @@ export function createActivityWebRouter(options: ActivityWebOptions): ActivityWe
     });
   });
 
-  router.get("/api/stats", (req, res) => {
-    if (!isAuthenticated(req)) {
-      res.status(401).json({ error: "Unauthorized" });
-      return;
-    }
+  router.get("/api/stats", requireAuth, (_req, res) => {
     res.json(activity.getBottleneckStats(holdMs));
   });
 
-  router.get("/api/snapshots", (req, res) => {
-    if (!isAuthenticated(req)) {
-      res.status(401).json({ error: "Unauthorized" });
-      return;
-    }
+  router.get("/api/snapshots", requireAuth, (_req, res) => {
     res.json({
       snapshots: snapshotStore ? snapshotStore.listSnapshots(50) : [],
       totalCompressedBytes: snapshotStore ? snapshotStore.totalCompressedBytes() : 0,
     });
   });
 
-  router.get("/api/snapshots/:id/diff", (req, res) => {
-    if (!isAuthenticated(req)) {
-      res.status(401).json({ error: "Unauthorized" });
-      return;
-    }
+  router.get("/api/snapshots/:id/diff", requireAuth, (req, res) => {
     const id = Number(req.params.id);
     if (!Number.isInteger(id) || id <= 0 || !snapshotStore) {
       res.status(404).json({ error: "Snapshot not found" });
@@ -408,26 +419,14 @@ export function createActivityWebRouter(options: ActivityWebOptions): ActivityWe
     }
   });
 
-  router.get("/api/checkpoints", (req, res) => {
-    if (!isAuthenticated(req)) {
-      res.status(401).json({ error: "Unauthorized" });
-      return;
-    }
+  router.get("/api/checkpoints", requireAuth, (_req, res) => {
     res.json({
       checkpoints: checkpointStore ? checkpointStore.listCheckpoints(30) : [],
       pendingCheckpoints: checkpointStore ? checkpointStore.listPendingCheckpoints(10) : [],
     });
   });
 
-  router.post("/api/checkpoints", (req, res) => {
-    if (!isAuthenticated(req)) {
-      res.status(401).json({ error: "Unauthorized" });
-      return;
-    }
-    if (!isSameOriginRequest(req, publicBaseHost)) {
-      res.status(403).json({ error: "Cross-origin request rejected" });
-      return;
-    }
+  router.post("/api/checkpoints", requireAuth, requireSameOrigin, (req, res) => {
     if (!checkpointStore || !workspace) {
       res.status(503).json({ error: "CheckpointStore unavailable" });
       return;
@@ -457,11 +456,7 @@ export function createActivityWebRouter(options: ActivityWebOptions): ActivityWe
     }
   });
 
-  router.get("/api/checkpoints/:id/diff", (req, res) => {
-    if (!isAuthenticated(req)) {
-      res.status(401).json({ error: "Unauthorized" });
-      return;
-    }
+  router.get("/api/checkpoints/:id/diff", requireAuth, (req, res) => {
     const id = Number(req.params.id);
     if (!Number.isInteger(id) || id <= 0 || !checkpointStore) {
       res.status(404).json({ error: "Checkpoint not found" });
@@ -476,15 +471,7 @@ export function createActivityWebRouter(options: ActivityWebOptions): ActivityWe
     }
   });
 
-  router.post("/api/checkpoints/:id/undo", async (req, res) => {
-    if (!isAuthenticated(req)) {
-      res.status(401).json({ error: "Unauthorized" });
-      return;
-    }
-    if (!isSameOriginRequest(req, publicBaseHost)) {
-      res.status(403).json({ error: "Cross-origin request rejected" });
-      return;
-    }
+  router.post("/api/checkpoints/:id/undo", requireAuth, requireSameOrigin, async (req, res) => {
     const id = Number(req.params.id);
     if (!Number.isInteger(id) || id <= 0 || !checkpointStore) {
       res.status(404).json({ error: "Checkpoint not found" });
@@ -511,15 +498,7 @@ export function createActivityWebRouter(options: ActivityWebOptions): ActivityWe
     }
   });
 
-  router.post("/api/snapshots/:id/undo", async (req, res) => {
-    if (!isAuthenticated(req)) {
-      res.status(401).json({ error: "Unauthorized" });
-      return;
-    }
-    if (!isSameOriginRequest(req, publicBaseHost)) {
-      res.status(403).json({ error: "Cross-origin request rejected" });
-      return;
-    }
+  router.post("/api/snapshots/:id/undo", requireAuth, requireSameOrigin, async (req, res) => {
     const id = Number(req.params.id);
     if (!Number.isInteger(id) || id <= 0 || !snapshotStore) {
       res.status(404).json({ error: "Snapshot not found" });
@@ -546,15 +525,7 @@ export function createActivityWebRouter(options: ActivityWebOptions): ActivityWe
     }
   });
 
-  router.post("/api/tasks/kill", (req, res) => {
-    if (!isAuthenticated(req)) {
-      res.status(401).json({ error: "Unauthorized" });
-      return;
-    }
-    if (!isSameOriginRequest(req, publicBaseHost)) {
-      res.status(403).json({ error: "Cross-origin request rejected" });
-      return;
-    }
+  router.post("/api/tasks/kill", requireAuth, requireSameOrigin, (req, res) => {
     const body = (req.body ?? {}) as { sessionId?: unknown; taskId?: unknown };
     const sessionId = typeof body.sessionId === "string" ? body.sessionId.trim() : "";
     const taskId = typeof body.taskId === "string" ? body.taskId.trim() : "";
@@ -566,25 +537,13 @@ export function createActivityWebRouter(options: ActivityWebOptions): ActivityWe
     res.redirect(303, `${WORKSPACE_WEB_PATH}/`);
   });
 
-  router.get("/api/approvals", (req, res) => {
-    if (!isAuthenticated(req)) {
-      res.status(401).json({ error: "Unauthorized" });
-      return;
-    }
+  router.get("/api/approvals", requireAuth, (_req, res) => {
     res.json({
       approvals: hitl ? hitl.listApprovals(50) : [],
     });
   });
 
   const handleApprovalDecision = (decision: "approved" | "denied") => (req: Request, res: Response) => {
-    if (!isAuthenticated(req)) {
-      res.status(401).json({ error: "Unauthorized" });
-      return;
-    }
-    if (!isSameOriginRequest(req, publicBaseHost)) {
-      res.status(403).json({ error: "Cross-origin request rejected" });
-      return;
-    }
     const id = String(req.params.id ?? "").trim();
     const ok = Boolean(hitl && id && hitl.decide(id, decision));
     if (req.accepts(["json", "html"]) === "json") {
@@ -594,18 +553,10 @@ export function createActivityWebRouter(options: ActivityWebOptions): ActivityWe
     res.redirect(303, `${WORKSPACE_WEB_PATH}/`);
   };
 
-  router.post("/api/approvals/:id/approve", handleApprovalDecision("approved"));
-  router.post("/api/approvals/:id/deny", handleApprovalDecision("denied"));
+  router.post("/api/approvals/:id/approve", requireAuth, requireSameOrigin, handleApprovalDecision("approved"));
+  router.post("/api/approvals/:id/deny", requireAuth, requireSameOrigin, handleApprovalDecision("denied"));
 
-  router.post("/api/pairing-code", (req, res) => {
-    if (!isAuthenticated(req)) {
-      res.status(401).json({ error: "Unauthorized" });
-      return;
-    }
-    if (!isSameOriginRequest(req, publicBaseHost)) {
-      res.status(403).json({ error: "Cross-origin request rejected" });
-      return;
-    }
+  router.post("/api/pairing-code", requireAuth, requireSameOrigin, (_req, res) => {
     if (!createPairingCode) {
       res.status(501).json({ error: "Pairing code generator is not configured" });
       return;
@@ -619,15 +570,7 @@ export function createActivityWebRouter(options: ActivityWebOptions): ActivityWe
     });
   });
 
-  router.post("/api/pause-writes", (req, res) => {
-    if (!isAuthenticated(req)) {
-      res.status(401).json({ error: "Unauthorized" });
-      return;
-    }
-    if (!isSameOriginRequest(req, publicBaseHost)) {
-      res.status(403).json({ error: "Cross-origin request rejected" });
-      return;
-    }
+  router.post("/api/pause-writes", requireAuth, requireSameOrigin, (req, res) => {
     if (!setWritesPaused) {
       res.status(501).json({ error: "Kill switch is not configured" });
       return;
@@ -654,15 +597,7 @@ export function createActivityWebRouter(options: ActivityWebOptions): ActivityWe
     res.redirect(303, `${WORKSPACE_WEB_PATH}/`);
   });
 
-  router.post("/api/security-profile", (req, res) => {
-    if (!isAuthenticated(req)) {
-      res.status(401).json({ error: "Unauthorized" });
-      return;
-    }
-    if (!isSameOriginRequest(req, publicBaseHost)) {
-      res.status(403).json({ error: "Cross-origin request rejected" });
-      return;
-    }
+  router.post("/api/security-profile", requireAuth, requireSameOrigin, (req, res) => {
     if (!setSecurityProfile) {
       res.status(501).json({ error: "Security profile switching is not configured" });
       return;
@@ -694,15 +629,7 @@ export function createActivityWebRouter(options: ActivityWebOptions): ActivityWe
     res.redirect(303, `${WORKSPACE_WEB_PATH}/`);
   });
 
-  router.post("/api/revoke-sessions", (req, res) => {
-    if (!isAuthenticated(req)) {
-      res.status(401).json({ error: "Unauthorized" });
-      return;
-    }
-    if (!isSameOriginRequest(req, publicBaseHost)) {
-      res.status(403).json({ error: "Cross-origin request rejected" });
-      return;
-    }
+  router.post("/api/revoke-sessions", requireAuth, requireSameOrigin, (req, res) => {
     if (!revokeAllSessions) {
       res.status(501).json({ error: "OAuth session revocation is not configured" });
       return;
@@ -715,15 +642,7 @@ export function createActivityWebRouter(options: ActivityWebOptions): ActivityWe
     res.redirect(303, `${WORKSPACE_WEB_PATH}/`);
   });
 
-  router.post("/api/hub/toggle", async (req, res) => {
-    if (!isAuthenticated(req)) {
-      res.status(401).json({ error: "Unauthorized" });
-      return;
-    }
-    if (!isSameOriginRequest(req, publicBaseHost)) {
-      res.status(403).json({ error: "Cross-origin request rejected" });
-      return;
-    }
+  router.post("/api/hub/toggle", requireAuth, requireSameOrigin, async (req, res) => {
     if (!toggleMcpHubServer) {
       res.status(501).json({ error: "MCP Hub is not configured" });
       return;
@@ -764,26 +683,14 @@ export function createActivityWebRouter(options: ActivityWebOptions): ActivityWe
     res.redirect(303, `${WORKSPACE_WEB_PATH}/`);
   });
 
-  router.get("/api/tool-policies", (req, res) => {
-    if (!isAuthenticated(req)) {
-      res.status(401).json({ error: "Unauthorized" });
-      return;
-    }
+  router.get("/api/tool-policies", requireAuth, (_req, res) => {
     res.json({
       toolPolicies: getToolPolicies ? getToolPolicies() : {},
       tools: listKnownTools ? listKnownTools() : [],
     });
   });
 
-  router.post("/api/tool-policies", (req, res) => {
-    if (!isAuthenticated(req)) {
-      res.status(401).json({ error: "Unauthorized" });
-      return;
-    }
-    if (!isSameOriginRequest(req, publicBaseHost)) {
-      res.status(403).json({ error: "Cross-origin request rejected" });
-      return;
-    }
+  router.post("/api/tool-policies", requireAuth, requireSameOrigin, (req, res) => {
     if (!setToolPolicy) {
       res.status(501).json({ error: "Tool policies are not configured" });
       return;
@@ -1162,6 +1069,8 @@ function renderDashboardHtml(data: {
     .diff-hdr { color: #f8fafc; font-weight: 700; }
     .pause-banner { margin-bottom: 16px; padding: 12px 16px; border-radius: 10px; border: 1px solid #ef4444; background: #7f1d1d; color: #fef2f2; font-size: 13px; font-weight: 600; display: flex; align-items: center; justify-content: space-between; gap: 12px; }
     .pause-banner[hidden] { display: none; }
+    .error-banner { margin-bottom: 16px; padding: 10px 14px; border-radius: 10px; border: 1px solid #f87171; background: #450a0a; color: #fecaca; font-size: 13px; display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+    .error-banner[hidden] { display: none; }
     .pairing-box { margin-bottom: 16px; padding: 12px 16px; border-radius: 10px; border: 1px solid #0284c7; background: #0c4a6e; color: #e0f2fe; font-size: 13px; display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
     .pairing-box[hidden] { display: none; }
     .pairing-code { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 20px; font-weight: 800; letter-spacing: 0.12em; padding: 4px 10px; border-radius: 6px; background: #020617; color: #38bdf8; }
@@ -1208,6 +1117,10 @@ function renderDashboardHtml(data: {
     </div>
   </header>
   <div class="container">
+    <div id="ui-error-banner" class="error-banner" role="alert" hidden>
+      <span id="ui-error-message"></span>
+      <button id="ui-error-dismiss" class="btn" type="button" aria-label="Dismiss error">Dismiss</button>
+    </div>
     <div id="writes-paused-banner" class="pause-banner"${data.writesPaused ? "" : " hidden"}>
       <span>緊急暫停寫入（Kill Switch）已開啟：所有遠端寫入與指令執行已凍結，唯讀查詢與強制終止任務仍可使用。</span>
     </div>
@@ -1291,7 +1204,28 @@ function renderDashboardHtml(data: {
       const pairingCodeCountdown = document.getElementById("pairing-code-countdown");
       const profileSwitcher = document.getElementById("profile-switcher");
       const revokeSessionsBtn = document.getElementById("revoke-sessions-btn");
+      const uiErrorBanner = document.getElementById("ui-error-banner");
+      const uiErrorMessage = document.getElementById("ui-error-message");
+      const uiErrorDismiss = document.getElementById("ui-error-dismiss");
       let pairingTimer = null;
+
+      const readErrorText = (err) => (err && err.message ? err.message : String(err || "Unknown error"));
+
+      const showUiError = (msg) => {
+        if (!uiErrorBanner || !uiErrorMessage) return;
+        uiErrorMessage.textContent = String(msg || "Request failed");
+        uiErrorBanner.hidden = false;
+      };
+
+      const clearUiError = () => {
+        if (!uiErrorBanner || !uiErrorMessage) return;
+        uiErrorMessage.textContent = "";
+        uiErrorBanner.hidden = true;
+      };
+
+      if (uiErrorDismiss) {
+        uiErrorDismiss.addEventListener("click", clearUiError);
+      }
 
       const syncProfileUi = (profile) => {
         if (!profileSwitcher) return;
@@ -1313,11 +1247,16 @@ function renderDashboardHtml(data: {
                 headers: { "Content-Type": "application/json", "Accept": "application/json" },
                 body: JSON.stringify({ profile: nextProfile }),
               });
-              const payload = await resp.json();
-              if (payload && payload.ok) {
-                syncProfileUi(payload.securityProfile);
+              const payload = await resp.json().catch(() => null);
+              if (!resp.ok || !payload || !payload.ok) {
+                showUiError("Failed to update security profile: " + (payload && payload.error ? payload.error : "HTTP " + resp.status));
+                return;
               }
-            } catch {}
+              clearUiError();
+              syncProfileUi(payload.securityProfile);
+            } catch (err) {
+              showUiError("Failed to update security profile: " + readErrorText(err));
+            }
           });
         });
       }
@@ -1329,12 +1268,17 @@ function renderDashboardHtml(data: {
               method: "POST",
               headers: { "Accept": "application/json" },
             });
-            const payload = await resp.json();
-            if (payload && payload.ok) {
-              revokeSessionsBtn.textContent = "已吊銷 (" + String(payload.revokedCount ?? 0) + ")";
-              setTimeout(() => { revokeSessionsBtn.textContent = "吊銷全部 OAuth 工作階段"; }, 3000);
+            const payload = await resp.json().catch(() => null);
+            if (!resp.ok || !payload || !payload.ok) {
+              showUiError("Failed to revoke OAuth sessions: " + (payload && payload.error ? payload.error : "HTTP " + resp.status));
+              return;
             }
-          } catch {}
+            clearUiError();
+            revokeSessionsBtn.textContent = "已吊銷 (" + String(payload.revokedCount ?? 0) + ")";
+            setTimeout(() => { revokeSessionsBtn.textContent = "吊銷全部 OAuth 工作階段"; }, 3000);
+          } catch (err) {
+            showUiError("Failed to revoke OAuth sessions: " + readErrorText(err));
+          }
         });
       }
 
@@ -1343,12 +1287,20 @@ function renderDashboardHtml(data: {
           const toolName = sel.getAttribute("data-tool");
           if (!toolName) return;
           try {
-            await fetch(base + "/api/tool-policies", {
+            const resp = await fetch(base + "/api/tool-policies", {
               method: "POST",
               headers: { "Content-Type": "application/json", "Accept": "application/json" },
               body: JSON.stringify({ tool: toolName, policy: sel.value }),
             });
-          } catch {}
+            const payload = await resp.json().catch(() => null);
+            if (!resp.ok || !payload || !payload.ok) {
+              showUiError("Failed to update tool policy for " + toolName + ": " + (payload && payload.error ? payload.error : "HTTP " + resp.status));
+              return;
+            }
+            clearUiError();
+          } catch (err) {
+            showUiError("Failed to update tool policy for " + toolName + ": " + readErrorText(err));
+          }
         });
       });
 
@@ -1372,11 +1324,16 @@ function renderDashboardHtml(data: {
               headers: { "Content-Type": "application/json", "Accept": "application/json" },
               body: JSON.stringify({ paused: nextPaused }),
             });
-            const payload = await resp.json();
-            if (payload && payload.ok) {
-              syncWritesPausedUi(payload.writesPaused);
+            const payload = await resp.json().catch(() => null);
+            if (!resp.ok || !payload || !payload.ok) {
+              showUiError("Failed to toggle write pause: " + (payload && payload.error ? payload.error : "HTTP " + resp.status));
+              return;
             }
-          } catch {}
+            clearUiError();
+            syncWritesPausedUi(payload.writesPaused);
+          } catch (err) {
+            showUiError("Failed to toggle write pause: " + readErrorText(err));
+          }
         });
       }
 
@@ -1387,8 +1344,12 @@ function renderDashboardHtml(data: {
               method: "POST",
               headers: { "Accept": "application/json" },
             });
-            const payload = await resp.json();
-            if (!payload || !payload.code) return;
+            const payload = await resp.json().catch(() => null);
+            if (!resp.ok || !payload || !payload.code) {
+              showUiError("Failed to generate pairing code: " + (payload && payload.error ? payload.error : "HTTP " + resp.status));
+              return;
+            }
+            clearUiError();
             if (pairingTimer) {
               clearInterval(pairingTimer);
               pairingTimer = null;
@@ -1407,7 +1368,9 @@ function renderDashboardHtml(data: {
             };
             updateCountdown();
             pairingTimer = setInterval(updateCountdown, 1000);
-          } catch {}
+          } catch (err) {
+            showUiError("Failed to generate pairing code: " + readErrorText(err));
+          }
         });
       }
 
@@ -1430,11 +1393,18 @@ function renderDashboardHtml(data: {
                 headers: { "Content-Type": "application/json", "Accept": "application/json" },
                 body: JSON.stringify({ id, enabled: !current }),
               });
-              const payload = await resp.json();
-              if (payload && payload.ok && payload.mcpHub) {
+              const payload = await resp.json().catch(() => null);
+              if (!resp.ok || !payload || !payload.ok) {
+                showUiError("Failed to toggle MCP Hub server " + id + ": " + (payload && payload.error ? payload.error : "HTTP " + resp.status));
+                return;
+              }
+              clearUiError();
+              if (payload.mcpHub) {
                 renderMcpHub(payload.mcpHub);
               }
-            } catch {}
+            } catch (err) {
+              showUiError("Failed to toggle MCP Hub server " + id + ": " + readErrorText(err));
+            }
           });
         });
       };
@@ -1481,12 +1451,22 @@ function renderDashboardHtml(data: {
           head.appendChild(el("span", "meta", Math.round((t.elapsedMs || 0) / 1000) + "s · " + t.taskId));
           const killBtn = el("button", "btn deny", "Kill");
           killBtn.type = "button";
-          killBtn.addEventListener("click", () => {
-            fetch(base + "/api/tasks/kill", {
-              method: "POST",
-              headers: { "Content-Type": "application/json", "Accept": "application/json" },
-              body: JSON.stringify({ sessionId: t.sessionId, taskId: t.taskId }),
-            });
+          killBtn.addEventListener("click", async () => {
+            try {
+              const resp = await fetch(base + "/api/tasks/kill", {
+                method: "POST",
+                headers: { "Content-Type": "application/json", "Accept": "application/json" },
+                body: JSON.stringify({ sessionId: t.sessionId, taskId: t.taskId }),
+              });
+              const payload = await resp.json().catch(() => null);
+              if (!resp.ok || !payload || !payload.ok) {
+                showUiError("Failed to kill task " + t.taskId + ": " + (payload && payload.error ? payload.error : "HTTP " + resp.status));
+                return;
+              }
+              clearUiError();
+            } catch (err) {
+              showUiError("Failed to kill task " + t.taskId + ": " + readErrorText(err));
+            }
           });
           head.appendChild(killBtn);
           card.appendChild(head);
@@ -1515,11 +1495,21 @@ function renderDashboardHtml(data: {
           for (const act of ["approve", "deny"]) {
             const btn = el("button", act === "approve" ? "btn approve" : "btn deny", act === "approve" ? "Approve" : "Deny");
             btn.type = "button";
-            btn.addEventListener("click", () => {
-              fetch(base + "/api/approvals/" + encodeURIComponent(a.id) + "/" + act, {
-                method: "POST",
-                headers: { "Accept": "application/json" },
-              });
+            btn.addEventListener("click", async () => {
+              try {
+                const resp = await fetch(base + "/api/approvals/" + encodeURIComponent(a.id) + "/" + act, {
+                  method: "POST",
+                  headers: { "Accept": "application/json" },
+                });
+                const payload = await resp.json().catch(() => null);
+                if (!resp.ok || !payload || !payload.ok) {
+                  showUiError("Failed to " + act + " approval: " + (payload && payload.error ? payload.error : "HTTP " + resp.status));
+                  return;
+                }
+                clearUiError();
+              } catch (err) {
+                showUiError("Failed to " + act + " approval: " + readErrorText(err));
+              }
             });
             actions.appendChild(btn);
           }
@@ -1638,7 +1628,9 @@ function renderDashboardHtml(data: {
           if (Array.isArray(data.plans)) {
             renderPlans(data.plans);
           }
-        } catch {}
+        } catch (err) {
+          showUiError("Failed to parse plan update: " + readErrorText(err));
+        }
       });
       es.addEventListener("state", (ev) => {
         try {
@@ -1658,7 +1650,9 @@ function renderDashboardHtml(data: {
           }
           renderTasks(data.runningTasks);
           renderApprovals(data.pendingApprovals);
-        } catch {}
+        } catch (err) {
+          showUiError("Failed to parse live state update: " + readErrorText(err));
+        }
       });
     })();
   </script>

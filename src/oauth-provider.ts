@@ -10,6 +10,7 @@ import type {
   OAuthTokens,
 } from "@modelcontextprotocol/sdk/shared/auth.js";
 import { checkResourceAllowed, resourceUrlFromServerUrl } from "@modelcontextprotocol/sdk/shared/auth-utils.js";
+import type { DatabaseHandle } from "./db/client.js";
 import {
   generateTokenFamilyId,
   SqliteOAuthClientsStore,
@@ -138,6 +139,7 @@ function requestedScopesAllowed(requested: string[], supported: string[]): boole
 
 const TOKEN_CACHE_TTL_MS = 30_000;
 const TOKEN_CACHE_MAX_ENTRIES = 256;
+const MAX_AUTH_CODES = 512;
 
 export class SingleUserOAuthProvider implements OAuthServerProvider {
   readonly clientsStore: OAuthRegisteredClientsStore;
@@ -150,7 +152,7 @@ export class SingleUserOAuthProvider implements OAuthServerProvider {
   constructor(
     private readonly config: OAuthConfig,
     resourceServerUrl: URL,
-    stateDir: string,
+    stateDirOrDb: string | DatabaseHandle,
     storeCallbacks?: Pick<OAuthStoreOptions, "onFamilyRevoked" | "onRevokeAll">,
   ) {
     this.resourceServerUrl = resourceUrlFromServerUrl(resourceServerUrl);
@@ -159,7 +161,7 @@ export class SingleUserOAuthProvider implements OAuthServerProvider {
     );
     const graceMs = config.refreshTokenGraceMs
       ?? (config.refreshTokenGraceSeconds !== undefined ? config.refreshTokenGraceSeconds * 1000 : 0);
-    this.oauthStore = new SqliteOAuthStore(stateDir, {
+    this.oauthStore = new SqliteOAuthStore(stateDirOrDb, {
       refreshTokenGraceMs: graceMs,
       onFamilyRevoked: (familyId) => {
         this.tokenCache.clear();
@@ -221,11 +223,19 @@ export class SingleUserOAuthProvider implements OAuthServerProvider {
       return;
     }
 
+    const nowMs = Date.now();
+    this.pruneExpiredCodes(nowMs);
+    while (this.codes.size >= MAX_AUTH_CODES) {
+      const oldestCode = this.codes.keys().next().value;
+      if (oldestCode === undefined) break;
+      this.codes.delete(oldestCode);
+    }
+
     const code = `code-${randomUUID()}`;
     this.codes.set(code, {
       clientId: client.client_id,
       params,
-      expiresAtMs: Date.now() + CODE_TTL_MS,
+      expiresAtMs: nowMs + CODE_TTL_MS,
     });
 
     const redirectUrl = new URL(params.redirectUri);
@@ -378,13 +388,23 @@ export class SingleUserOAuthProvider implements OAuthServerProvider {
     }) || this.allowedResourceUrls.has(resourceUrlFromServerUrl(resource).href);
   }
 
+  private pruneExpiredCodes(nowMs = Date.now()): void {
+    for (const [key, rec] of this.codes) {
+      if (rec.expiresAtMs < nowMs) {
+        this.codes.delete(key);
+      }
+    }
+  }
+
   private validCodeRecord(
     client: OAuthClientInformationFull,
     authorizationCode: string,
   ): AuthorizationCodeRecord {
+    const nowMs = Date.now();
+    this.pruneExpiredCodes(nowMs);
     const record = this.codes.get(authorizationCode);
 
-    if (!record || record.clientId !== client.client_id || record.expiresAtMs < Date.now()) {
+    if (!record || record.clientId !== client.client_id || record.expiresAtMs < nowMs) {
       throw new InvalidGrantError("Invalid authorization code");
     }
 
