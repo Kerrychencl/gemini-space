@@ -198,16 +198,30 @@ export function matchesPathGlob(
 
   // Basename-only glob (e.g. "*.pem", "*.lock") matches file basename anywhere
   if (!normPattern.includes("/")) {
-    if (re.test(basename(canonicalTarget))) return true;
+    const targetBase = platform === "win32" && isWin32StylePath(canonicalTarget)
+      ? win32Path.basename(stripWinExtendedPrefix(canonicalTarget))
+      : basename(canonicalTarget);
+    if (re.test(targetBase)) return true;
   }
 
   // Test relative to workspace (both canonical and raw, e.g. macOS /var vs /private/var) and configured roots
   const candidateRoots: string[] = [];
   if (options.workspace) {
-    const rawWs = resolve(expandHomePath(options.workspace));
-    const realWs = realpathBestEffort(rawWs);
-    candidateRoots.push(realWs);
-    if (rawWs !== realWs) candidateRoots.push(rawWs);
+    if (platform === "win32" && isWin32StylePath(options.workspace)) {
+      const rawWs = win32Path.resolve(stripWinExtendedPrefix(options.workspace));
+      if (process.platform === "win32") {
+        const realWs = realpathBestEffort(rawWs);
+        candidateRoots.push(realWs);
+        if (rawWs !== realWs) candidateRoots.push(rawWs);
+      } else {
+        candidateRoots.push(rawWs);
+      }
+    } else {
+      const rawWs = resolve(expandHomePath(options.workspace));
+      const realWs = realpathBestEffort(rawWs);
+      candidateRoots.push(realWs);
+      if (rawWs !== realWs) candidateRoots.push(rawWs);
+    }
   }
   if (options.roots) {
     for (const r of options.roots) candidateRoots.push(r);
@@ -398,6 +412,7 @@ export function assertNoWindowsReparseEscape(
     inspector?: WindowsReparseInspector;
     rawPath?: string;
     deniedPaths?: readonly string[];
+    workspace?: string;
   } = {},
 ): void {
   const effectivePlatform = options.platform ?? process.platform;
@@ -435,7 +450,10 @@ export function assertNoWindowsReparseEscape(
     }
 
     if (options.deniedPaths && options.deniedPaths.length > 0) {
-      const deniedMatch = matchesDeniedPattern(resolvedTarget, options.deniedPaths);
+      const deniedMatch = matchesDeniedPattern(resolvedTarget, options.deniedPaths, {
+        workspace: options.workspace ?? canonicalRoots[0],
+        platform: effectivePlatform,
+      });
       if (deniedMatch !== null) {
         throw new AgyToolExecutionError(
           `security: access denied for path "${displayPath}" (Windows reparse target matched denied rule "${deniedMatch}")`,
@@ -489,6 +507,7 @@ export function resolveSafePath(
     inspector: options.windowsReparseInspector ?? policy.windowsReparseInspector,
     rawPath,
     deniedPaths: policy.deniedPaths,
+    workspace: policy.workspace,
   });
 
   if (!options.readOnly) {

@@ -6,6 +6,7 @@ import { SECURITY_PROFILES, TOOL_POLICIES, type SecurityProfile, type ToolPolicy
 import type { HitlApprovalRecord, HitlGate } from "./hitl-gate.js";
 import type { McpHubStatusSnapshot } from "./mcp-hub.js";
 import { redactSecrets, type PathGuardPolicy } from "./security.js";
+import { requestIp, type TrustProxyMode } from "./logger.js";
 import type { CheckpointMeta, CheckpointStore } from "./checkpoint-store.js";
 import type { PlanStore, SessionPlan } from "./plan-store.js";
 import type { FileSnapshotMeta, SnapshotStore } from "./snapshot-store.js";
@@ -15,6 +16,7 @@ const SESSION_COOKIE = "devspace_web_session";
 const SESSION_TTL_MS = 12 * 60 * 60 * 1_000;
 const LOGIN_WINDOW_MS = 15 * 60 * 1_000;
 const MAX_FAILED_LOGINS = 10;
+const MAX_FAILED_LOGIN_IPS = 1024;
 const MAX_SSE_CLIENTS = 10;
 const SSE_PUSH_MS = 1_000;
 const SSE_KEEPALIVE_MS = 15_000;
@@ -45,6 +47,7 @@ export interface ActivityWebOptions {
   getToolPolicies?: () => Record<string, ToolPolicy>;
   setToolPolicy?: (tool: string, policy: ToolPolicy | "default" | null) => void;
   listKnownTools?: () => string[];
+  trustProxy?: TrustProxyMode;
 }
 
 export type ActivityWebRouter = Router & { close: () => void };
@@ -76,6 +79,7 @@ export function createActivityWebRouter(options: ActivityWebOptions): ActivityWe
     getToolPolicies,
     setToolPolicy,
     listKnownTools,
+    trustProxy,
   } = options;
   const publicBaseHost = (() => {
     if (!publicBaseUrl) return undefined;
@@ -88,7 +92,7 @@ export function createActivityWebRouter(options: ActivityWebOptions): ActivityWe
 
   const router = express.Router() as ActivityWebRouter;
   const webSessions = new Map<string, number>();
-  const failedTimestamps: number[] = [];
+  const failedLoginsByIp = new Map<string, number[]>();
   const sseClients = new Set<Response>();
   let ssePushTimer: NodeJS.Timeout | undefined;
   let sseKeepaliveTimer: NodeJS.Timeout | undefined;
@@ -235,17 +239,52 @@ export function createActivityWebRouter(options: ActivityWebOptions): ActivityWe
 
   router.post("/login", (req, res) => {
     const now = Date.now();
-    while (failedTimestamps.length > 0 && now - failedTimestamps[0]! > LOGIN_WINDOW_MS) {
-      failedTimestamps.shift();
+    const appTrustProxy = req.app.get("trust proxy");
+    const effectiveTrustProxy: TrustProxyMode =
+      trustProxy !== undefined
+        ? trustProxy
+        : appTrustProxy === true
+          ? true
+          : appTrustProxy === "loopback"
+            ? "loopback"
+            : false;
+    const clientIp = requestIp(req, effectiveTrustProxy) ?? "unknown";
+
+    let timestamps = failedLoginsByIp.get(clientIp);
+    if (timestamps) {
+      while (timestamps.length > 0 && now - timestamps[0]! > LOGIN_WINDOW_MS) {
+        timestamps.shift();
+      }
+      if (timestamps.length === 0) {
+        failedLoginsByIp.delete(clientIp);
+        timestamps = undefined;
+      }
     }
-    if (failedTimestamps.length >= MAX_FAILED_LOGINS) {
+    if (timestamps && timestamps.length >= MAX_FAILED_LOGINS) {
       res.status(429).type("html").send(renderLoginHtml("Too many failed attempts. Try again later."));
       return;
     }
 
     const candidate = String((req.body as { owner_token?: unknown } | undefined)?.owner_token ?? "");
     if (!safeEquals(candidate, ownerToken)) {
-      failedTimestamps.push(now);
+      const updated = timestamps ? [...timestamps, now] : [now];
+      failedLoginsByIp.delete(clientIp);
+      if (failedLoginsByIp.size >= MAX_FAILED_LOGIN_IPS) {
+        for (const [ip, list] of failedLoginsByIp) {
+          while (list.length > 0 && now - list[0]! > LOGIN_WINDOW_MS) {
+            list.shift();
+          }
+          if (list.length === 0) {
+            failedLoginsByIp.delete(ip);
+          }
+        }
+        while (failedLoginsByIp.size >= MAX_FAILED_LOGIN_IPS) {
+          const oldestIp = failedLoginsByIp.keys().next().value;
+          if (oldestIp === undefined) break;
+          failedLoginsByIp.delete(oldestIp);
+        }
+      }
+      failedLoginsByIp.set(clientIp, updated);
       res.status(401).type("html").send(renderLoginHtml("Invalid owner password."));
       return;
     }

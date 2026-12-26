@@ -137,30 +137,35 @@ const toolsObj = new Proxy(baseToolsObj, {
 
 async function main(): Promise<void> {
   try {
-    const context: Record<string, unknown> = {
-      tools: toolsObj,
-      ...baseToolsObj,
-      console: Object.freeze({
-        log: makeLogger(""),
-        info: makeLogger("info"),
-        warn: makeLogger("warn"),
-        error: makeLogger("error"),
-      }),
-      sleep,
-      Buffer,
-      URL,
-      URLSearchParams,
-      TextEncoder,
-      TextDecoder,
-      AbortSignal: controller.signal,
-    };
+    const context: Record<string, unknown> = Object.assign(
+      Object.create(null) as Record<string, unknown>,
+      {
+        tools: toolsObj,
+        ...baseToolsObj,
+        console: Object.freeze({
+          log: makeLogger(""),
+          info: makeLogger("info"),
+          warn: makeLogger("warn"),
+          error: makeLogger("error"),
+        }),
+        sleep,
+        Buffer,
+        URL,
+        URLSearchParams,
+        TextEncoder,
+        TextDecoder,
+        AbortSignal: controller.signal,
+      },
+    );
     if (init.allowFetch) {
       context.fetch = globalThis.fetch;
     } else {
       Object.defineProperty(context, "fetch", { value: undefined, configurable: false, writable: false });
       Object.defineProperty(context, "WebSocket", { value: undefined, configurable: false, writable: false });
     }
-    const vmContext = vm.createContext(context);
+    const vmContext = vm.createContext(context, {
+      codeGeneration: { strings: false, wasm: false },
+    });
 
     const wrappedSource = `(async () => {\n${init.code}\n})()`;
     const script = new vm.Script(wrappedSource, {

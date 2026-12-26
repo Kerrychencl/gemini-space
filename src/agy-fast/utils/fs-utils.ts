@@ -552,6 +552,9 @@ export async function walkFiles(
   options: WalkOptions = {},
 ): Promise<WalkResult> {
   const resolvedRoot = path.resolve(rootDir);
+  if (isFastPathDenied(resolvedRoot)) {
+    return { files: [], truncated: false };
+  }
   const maxFiles = Math.max(0, Math.trunc(options.maxFiles ?? 5000));
   const maxDepth = options.maxDepth ?? 32;
   const includeHidden = options.includeHidden ?? false;

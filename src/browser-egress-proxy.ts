@@ -57,14 +57,19 @@ function parseIpv4Octets(ip: string): [number, number, number, number] | null {
 function classifyIpv4(ip: string): IpClassification {
   const octets = parseIpv4Octets(ip);
   if (!octets) return { kind: "blocked", label: "invalid-ipv4" };
-  const [a, b] = octets;
+  const [a, b, c] = octets;
   if (a === 127) return { kind: "loopback" };
   if (a === 0) return { kind: "blocked", label: "0.0.0.0/8" };
   if (a === 10) return { kind: "blocked", label: "10.0.0.0/8" };
   if (a === 100 && b >= 64 && b <= 127) return { kind: "blocked", label: "100.64.0.0/10" };
   if (a === 169 && b === 254) return { kind: "blocked", label: "169.254.0.0/16" };
   if (a === 172 && b >= 16 && b <= 31) return { kind: "blocked", label: "172.16.0.0/12" };
+  if (a === 192 && b === 0 && c === 0) return { kind: "blocked", label: "192.0.0.0/24" };
+  if (a === 192 && b === 0 && c === 2) return { kind: "blocked", label: "192.0.2.0/24" };
   if (a === 192 && b === 168) return { kind: "blocked", label: "192.168.0.0/16" };
+  if (a === 198 && (b === 18 || b === 19)) return { kind: "blocked", label: "198.18.0.0/15" };
+  if (a === 198 && b === 51 && c === 100) return { kind: "blocked", label: "198.51.100.0/24" };
+  if (a === 203 && b === 0 && c === 113) return { kind: "blocked", label: "203.0.113.0/24" };
   if (a >= 224 && a <= 239) return { kind: "blocked", label: "224.0.0.0/4" };
   if (a >= 240) return { kind: "blocked", label: "240.0.0.0/4" };
   return { kind: "public" };
@@ -138,6 +143,33 @@ export function classifyIpAddress(rawIp: string): IpClassification {
     const c = (words[7]! >> 8) & 0xff;
     const d = words[7]! & 0xff;
     return classifyIpv4(`${a}.${b}.${c}.${d}`);
+  }
+  // ::/96 (deprecated IPv4-compatible IPv6, excluding :: and ::1 handled above)
+  if (words.slice(0, 6).every((w) => w === 0)) {
+    return { kind: "blocked", label: "::/96" };
+  }
+  // 64:ff9b::/96 (NAT64 well-known prefix)
+  if (
+    words[0] === 0x0064 &&
+    words[1] === 0xff9b &&
+    words[2] === 0 &&
+    words[3] === 0 &&
+    words[4] === 0 &&
+    words[5] === 0
+  ) {
+    return { kind: "blocked", label: "64:ff9b::/96" };
+  }
+  // 64:ff9b:1::/48 (NAT64 local-use prefix)
+  if (words[0] === 0x0064 && words[1] === 0xff9b && words[2] === 0x0001) {
+    return { kind: "blocked", label: "64:ff9b:1::/48" };
+  }
+  // 2001:0000::/32 (Teredo tunneling)
+  if (words[0] === 0x2001 && words[1] === 0x0000) {
+    return { kind: "blocked", label: "2001::/32" };
+  }
+  // 2002::/16 (6to4 tunneling)
+  if (words[0] === 0x2002) {
+    return { kind: "blocked", label: "2002::/16" };
   }
   // fc00::/7 (unique local)
   if ((words[0]! & 0xfe00) === 0xfc00) {

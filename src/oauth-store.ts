@@ -321,6 +321,11 @@ export class SqliteOAuthStore {
         const { pair, tokenResponse } = buildNewPair(familyId);
         this.saveAccessToken(pair.accessTokenHash, { ...pair.accessToken, familyId });
         this.saveRefreshToken(pair.refreshTokenHash, { ...pair.refreshToken, familyId, rotatedAt: 0 });
+        this.putGraceCache(oldRefreshHash, {
+          expiresAt: row.rotated_at + this.refreshTokenGraceMs,
+          familyId,
+          tokenResponse,
+        });
         return { ok: true, tokens: tokenResponse, familyId, fromGraceCache: false };
       }
 

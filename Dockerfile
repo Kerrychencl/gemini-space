@@ -44,7 +44,7 @@ RUN pnpm install --frozen-lockfile
 # Copy application source
 COPY bin ./bin
 COPY src ./src
-COPY README.md README.zh-CN.md LICENSE ./
+COPY README.md LICENSE ./
 
 # Strip potential Windows CRLF endings from all bin files
 RUN find bin -type f -exec sed -i 's/\r$//' {} +
