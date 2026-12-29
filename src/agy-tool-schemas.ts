@@ -442,6 +442,90 @@ export const AGY_BUILTIN_DECLARATIONS: readonly AgyFunctionDeclaration[] = [
     },
   },
   {
+    name: "ask_user_choice",
+    description:
+      "Pop up an interactive clickable choice/confirmation card on the owner's /web/ dashboard and Gemini Web extension, holding up to 45s for the user's selection. Use this for architectural choices, clarifications, or confirmations instead of plain-text A/B/C lists.",
+    parameters: {
+      type: "OBJECT",
+      properties: {
+        Action: {
+          type: "STRING",
+          enum: ["ask", "wait", "cancel"],
+          description: "'ask' creates a new choice card and waits (default); 'wait' continues waiting on PromptId; 'cancel' cancels a pending prompt.",
+        },
+        PromptId: {
+          type: "STRING",
+          description: "Existing choice prompt ID (required for Action='wait' or 'cancel').",
+        },
+        Title: {
+          type: "STRING",
+          description: "Card heading (e.g. 'Choose implementation strategy').",
+        },
+        Question: {
+          type: "STRING",
+          description: "Single question shorthand when asking 1 question.",
+        },
+        Options: {
+          type: "ARRAY",
+          maxItems: 12,
+          description: "Selectable option labels for single-question shorthand.",
+          items: { type: "STRING" },
+        },
+        MultiSelect: {
+          type: "BOOLEAN",
+          description: "Allow selecting multiple options for single-question shorthand (default false).",
+        },
+        Questions: {
+          type: "ARRAY",
+          maxItems: 8,
+          description: "Multiple questions: [{ Question, Options, MultiSelect? }].",
+          items: {
+            type: "OBJECT",
+            properties: {
+              Question: { type: "STRING", minLength: "1" },
+              Options: { type: "ARRAY", items: { type: "STRING" } },
+              MultiSelect: { type: "BOOLEAN" },
+            },
+            required: ["Question", "Options"],
+          },
+        },
+        AllowCustom: {
+          type: "BOOLEAN",
+          description: "Include an optional free-text note field (default true).",
+        },
+        WaitSec: {
+          type: "INTEGER",
+          minimum: 1,
+          maximum: 55,
+          description: "Seconds to hold waiting for the user's click before returning pending (default 45, max 55).",
+        },
+      },
+    },
+  },
+  {
+    name: "local_memory",
+    description:
+      "Read or persist cross-conversation markdown notes scoped by project/topic (stored safely under stateDir/memory/<topic>.md with secret redaction). Actions: read (default), append, replace, list, delete.",
+    parameters: {
+      type: "OBJECT",
+      properties: {
+        Action: {
+          type: "STRING",
+          enum: ["read", "append", "replace", "list", "delete"],
+          description: "Memory action (default 'read').",
+        },
+        Topic: {
+          type: "STRING",
+          description: "Project or topic key (alphanumeric, '-', '_', max 48 chars; default 'global').",
+        },
+        Content: {
+          type: "STRING",
+          description: "Markdown note text (required for 'append' and 'replace').",
+        },
+      },
+    },
+  },
+  {
     name: "preview_web",
     description:
       "Inspect a web page using headless Chromium routed through a local SSRF-safe egress proxy. Captures HTTP status, title, console errors/warnings, failed network requests, visible text summary, optional lightweight interactions (up to 10 steps), and optional PNG screenshot to ScreenshotPath.",

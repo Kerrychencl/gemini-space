@@ -44,10 +44,25 @@ import {
   type PathGuardPolicy,
 } from "./security.js";
 import type { CheckpointStore } from "./checkpoint-store.js";
+import {
+  ChoiceStore,
+  DEFAULT_CHOICE_WAIT_MS,
+  formatChoicePromptText,
+  type ChoicePrompt,
+} from "./choice-store.js";
 import { formatPlanText, PlanStore } from "./plan-store.js";
+import type { PreviewMediaStore } from "./preview-media-store.js";
+import { ProjectMemoryStore } from "./project-memory.js";
 import type { SnapshotStore } from "./snapshot-store.js";
 
 export type { AgyFunctionDeclaration };
+
+export interface ActiveWorkspaceState {
+  activeWorkspace: string;
+  activePath: string;
+  workspaceLocked: boolean;
+  workspaces: Array<{ name: string; path: string }>;
+}
 
 export interface RunningTaskSnapshot {
   sessionId: string;
@@ -149,6 +164,8 @@ export function buildServerInstructions(
     `If run_command exceeds ${holdSeconds} seconds and returns a background task id, call manage_task with Action "status" and that TaskId: the server holds each status check up to ${holdSeconds} seconds until the task finishes. Repeat until completion when your task depends on the output.`,
     "Completion notices for background tasks in your session are also appended to subsequent tool results.",
     "For multi-step tasks, use manage_plan (Action: 'set' | 'get' | 'clear') to track your goal, step statuses, and key findings in real time on the owner's /web/ dashboard.",
+    "When you need the owner to choose between approaches or confirm a decision, use ask_user_choice to show an interactive clickable choice card on /web/ and the Gemini Web extension (holds up to 45s).",
+    "Use local_memory (Action: 'read' | 'append' | 'replace' | 'list' | 'delete') to store and recall concise cross-conversation project notes.",
   ];
 
   if (options.browserEnabled) {
@@ -184,12 +201,18 @@ export class AgyBridge {
   private readonly snapshotStore: SnapshotStore | undefined;
   private readonly checkpointStore: CheckpointStore | undefined;
   private readonly planStore: PlanStore;
+  private readonly choiceStore: ChoiceStore;
+  private readonly projectMemory: ProjectMemoryStore;
+  private readonly previewMediaStore: PreviewMediaStore | undefined;
+  private readonly publicBaseUrl: string | undefined;
   private readonly browserConfig: BrowserConfig;
   private readonly browserPreview: BrowserPreviewManager;
   private gcTimer: NodeJS.Timeout | undefined;
   private closing = false;
   private writesPaused = false;
   private securityProfile: SecurityProfile = "power";
+  private activeWorkspaceName = "default";
+  private activeWorkspaceLocked = false;
   private readonly toolPolicies = new Map<string, ToolPolicy>();
 
   constructor(
@@ -203,6 +226,10 @@ export class AgyBridge {
       snapshotStore?: SnapshotStore;
       checkpointStore?: CheckpointStore;
       planStore?: PlanStore;
+      choiceStore?: ChoiceStore;
+      projectMemory?: ProjectMemoryStore;
+      previewMediaStore?: PreviewMediaStore;
+      publicBaseUrl?: string;
       browser?: BrowserConfig;
       selfServerPort?: number;
       browserPreview?: BrowserPreviewManager;
@@ -236,6 +263,10 @@ export class AgyBridge {
     this.snapshotStore = options?.snapshotStore;
     this.checkpointStore = options?.checkpointStore;
     this.planStore = options?.planStore ?? new PlanStore();
+    this.choiceStore = options?.choiceStore ?? new ChoiceStore();
+    this.projectMemory = options?.projectMemory ?? new ProjectMemoryStore(dirname(config.agyHome));
+    this.previewMediaStore = options?.previewMediaStore;
+    this.publicBaseUrl = options?.publicBaseUrl;
     this.browserConfig = options?.browser ?? {
       enabled: true,
       allowedLoopbackPorts: [],
@@ -252,6 +283,44 @@ export class AgyBridge {
 
   getPlanStore(): PlanStore {
     return this.planStore;
+  }
+
+  getChoiceStore(): ChoiceStore {
+    return this.choiceStore;
+  }
+
+  getProjectMemoryStore(): ProjectMemoryStore {
+    return this.projectMemory;
+  }
+
+  getPreviewMediaStore(): PreviewMediaStore | undefined {
+    return this.previewMediaStore;
+  }
+
+  getWorkspaceState(): ActiveWorkspaceState {
+    const active = this.lookupWorkspaceProfile(this.activeWorkspaceName);
+    const workspaces: Array<{ name: string; path: string }> = [
+      { name: "default", path: this.config.workspace },
+      ...Object.entries(this.workspaces).map(([name, profile]) => ({
+        name,
+        path: profile.path,
+      })),
+    ];
+    return {
+      activeWorkspace: active.name,
+      activePath: active.workspace,
+      workspaceLocked: this.activeWorkspaceLocked,
+      workspaces,
+    };
+  }
+
+  setActiveWorkspaceLock(workspaceName: string | null | undefined, locked: boolean): ActiveWorkspaceState {
+    if (typeof workspaceName === "string" && workspaceName.trim().length > 0) {
+      const resolved = this.lookupWorkspaceProfile(workspaceName);
+      this.activeWorkspaceName = resolved.name;
+    }
+    this.activeWorkspaceLocked = Boolean(locked);
+    return this.getWorkspaceState();
   }
 
   setServerPort(port: number): void {
@@ -377,16 +446,47 @@ export class AgyBridge {
     const override = typeof explicitWorkspace === "string" && explicitWorkspace.trim().length > 0
       ? explicitWorkspace.trim()
       : undefined;
+
+    let resolved: { name: string; workspace: string; policy: PathGuardPolicy | undefined };
     if (override) {
-      return this.lookupWorkspaceProfile(override);
+      resolved = this.lookupWorkspaceProfile(override);
+    } else if (entry.workspaceName !== "default") {
+      resolved = this.lookupWorkspaceProfile(entry.workspaceName);
+    } else if (this.activeWorkspaceName !== "default") {
+      resolved = this.lookupWorkspaceProfile(this.activeWorkspaceName);
+    } else {
+      resolved = {
+        name: "default",
+        workspace: entry.workspace,
+        policy: this.pathGuardPolicy,
+      };
     }
-    if (entry.workspaceName !== "default") {
-      return this.lookupWorkspaceProfile(entry.workspaceName);
+
+    if (!this.activeWorkspaceLocked) {
+      return resolved;
     }
+
+    const lockedProfile = this.lookupWorkspaceProfile(this.activeWorkspaceName);
+    const basePolicy = lockedProfile.policy;
+    const readOnlyRoots = Array.from(
+      new Set([
+        ...(this.pathGuardPolicy?.readOnlyAllowedRoots ?? []),
+        ...(this.pathGuardPolicy?.allowedRoots ?? [this.config.workspace]),
+        ...(lockedProfile.policy.readOnlyAllowedRoots ?? []),
+        ...(lockedProfile.policy.allowedRoots ?? [lockedProfile.workspace]),
+        ...(resolved.policy?.readOnlyAllowedRoots ?? []),
+        ...(resolved.policy?.allowedRoots ?? [resolved.workspace]),
+      ]),
+    );
     return {
-      name: "default",
-      workspace: entry.workspace,
-      policy: this.pathGuardPolicy,
+      name: lockedProfile.name,
+      workspace: lockedProfile.workspace,
+      policy: {
+        ...basePolicy,
+        workspace: lockedProfile.workspace,
+        allowedRoots: [lockedProfile.workspace],
+        readOnlyAllowedRoots: readOnlyRoots,
+      },
     };
   }
 
@@ -416,6 +516,7 @@ export class AgyBridge {
     this.mcpSessions.clear();
     this.sessionsByUuid.clear();
     this.planStore.clearAll();
+    this.choiceStore.close();
     await this.browserPreview.close();
   }
 
@@ -534,8 +635,13 @@ export class AgyBridge {
       || name === "quick_outline"
       || name === "read_slices"
       || name === "manage_plan"
+      || name === "ask_user_choice"
     ) {
       return true;
+    }
+    if (name === "local_memory") {
+      const action = typeof args.Action === "string" && args.Action.trim() ? args.Action.trim().toLowerCase() : "read";
+      return action === "read" || action === "list";
     }
     if (name === "manage_task") {
       const action = typeof args.Action === "string" ? args.Action : "";
@@ -609,8 +715,16 @@ export class AgyBridge {
         || name === "quick_outline"
         || name === "read_slices"
         || name === "manage_plan"
+        || name === "ask_user_choice"
       ) {
         return null;
+      }
+      if (name === "local_memory") {
+        const action = typeof args.Action === "string" && args.Action.trim() ? args.Action.trim().toLowerCase() : "read";
+        if (action === "read" || action === "list") {
+          return null;
+        }
+        return `[PROFILE_FORBIDDEN] (profile=readonly) local_memory(${action}) is not allowed in readonly security profile.`;
       }
       if (name === "manage_task") {
         const action = typeof args.Action === "string" ? args.Action : "";
@@ -976,6 +1090,110 @@ export class AgyBridge {
           } else {
             throw new AgyToolExecutionError(`Unsupported manage_plan Action: "${action}"`);
           }
+        } else if (name === "ask_user_choice") {
+          const action = typeof args.Action === "string" && args.Action.trim()
+            ? args.Action.trim().toLowerCase()
+            : "ask";
+          const waitSecRaw = typeof args.WaitSec === "number" && Number.isFinite(args.WaitSec)
+            ? Math.floor(args.WaitSec)
+            : Math.round(DEFAULT_CHOICE_WAIT_MS / 1000);
+          const waitMs = Math.max(1_000, Math.min(55_000, waitSecRaw * 1000));
+          if (action === "cancel") {
+            const promptId = typeof args.PromptId === "string" ? args.PromptId.trim() : "";
+            if (!promptId) throw new AgyToolExecutionError("ask_user_choice(cancel) requires PromptId.");
+            const res = this.choiceStore.answerPrompt(promptId, {
+              cancelled: true,
+              note: "Cancelled by assistant",
+            });
+            outText = res.prompt ? formatChoicePromptText(res.prompt) : `Choice prompt not found: ${promptId}`;
+          } else if (action === "wait") {
+            const promptId = typeof args.PromptId === "string" ? args.PromptId.trim() : "";
+            if (!promptId) throw new AgyToolExecutionError("ask_user_choice(wait) requires PromptId.");
+            const prompt = await this.choiceStore.waitForPrompt(promptId, waitMs);
+            outText = formatChoicePromptText(prompt);
+          } else if (action === "ask") {
+            const questions: Array<{ question: string; options: string[]; multiSelect?: boolean }> = [];
+            if (Array.isArray(args.Questions) && args.Questions.length > 0) {
+              for (const item of args.Questions) {
+                if (!item || typeof item !== "object") continue;
+                const rec = item as Record<string, unknown>;
+                const q = typeof rec.Question === "string" ? rec.Question.trim() : "";
+                const opts = Array.isArray(rec.Options)
+                  ? rec.Options.map((o) => String(o ?? "").trim()).filter(Boolean)
+                  : [];
+                if (q && opts.length > 0) {
+                  questions.push({
+                    question: q,
+                    options: opts,
+                    multiSelect: Boolean(rec.MultiSelect),
+                  });
+                }
+              }
+            }
+            if (questions.length === 0) {
+              const q = typeof args.Question === "string" ? args.Question.trim() : "";
+              const opts = Array.isArray(args.Options)
+                ? args.Options.map((o) => String(o ?? "").trim()).filter(Boolean)
+                : [];
+              if (q && opts.length > 0) {
+                questions.push({
+                  question: q,
+                  options: opts,
+                  multiSelect: Boolean(args.MultiSelect),
+                });
+              }
+            }
+            if (questions.length === 0) {
+              throw new AgyToolExecutionError("ask_user_choice requires Question+Options or non-empty Questions.");
+            }
+            const created: ChoicePrompt = this.choiceStore.createPrompt({
+              sessionId: targetEntry.mcpSessionId,
+              title: typeof args.Title === "string" ? args.Title : undefined,
+              questions,
+              allowCustom: typeof args.AllowCustom === "boolean" ? args.AllowCustom : true,
+            });
+            const resolvedPrompt = await this.choiceStore.waitForPrompt(created.id, waitMs);
+            outText = formatChoicePromptText(resolvedPrompt);
+          } else {
+            throw new AgyToolExecutionError(`Unsupported ask_user_choice Action: "${action}"`);
+          }
+        } else if (name === "local_memory") {
+          const action = typeof args.Action === "string" && args.Action.trim()
+            ? args.Action.trim().toLowerCase()
+            : "read";
+          const topic = typeof args.Topic === "string" ? args.Topic : undefined;
+          if (action === "list") {
+            const topics = this.projectMemory.listTopics();
+            const wsState = this.getWorkspaceState();
+            outText = JSON.stringify({
+              activeWorkspace: wsState.activeWorkspace,
+              activePath: wsState.activePath,
+              workspaceLocked: wsState.workspaceLocked,
+              topics,
+            }, null, 2);
+          } else if (action === "read") {
+            const mem = this.projectMemory.read(topic);
+            const wsState = this.getWorkspaceState();
+            outText = JSON.stringify({
+              activeWorkspace: wsState.activeWorkspace,
+              activePath: wsState.activePath,
+              workspaceLocked: wsState.workspaceLocked,
+              ...mem,
+            }, null, 2);
+          } else if (action === "append") {
+            const content = typeof args.Content === "string" ? args.Content : "";
+            const res = this.projectMemory.append(topic, content);
+            outText = JSON.stringify({ ok: true, action: "append", topic: res.topic, bytes: res.bytes }, null, 2);
+          } else if (action === "replace") {
+            const content = typeof args.Content === "string" ? args.Content : "";
+            const res = this.projectMemory.replace(topic, content);
+            outText = JSON.stringify({ ok: true, action: "replace", topic: res.topic, bytes: res.bytes }, null, 2);
+          } else if (action === "delete") {
+            const res = this.projectMemory.remove(topic ?? "global");
+            outText = JSON.stringify({ ok: true, action: "delete", ...res }, null, 2);
+          } else {
+            throw new AgyToolExecutionError(`Unsupported local_memory Action: "${action}"`);
+          }
         } else if (name === "preview_web") {
           targetEntry.nextStepIndex();
           const screenshotPath = typeof args.ScreenshotPath === "string" && args.ScreenshotPath.trim().length > 0
@@ -995,6 +1213,8 @@ export class AgyBridge {
           }
           outText = await this.browserPreview.execute(args as PreviewWebArgs, {
             policy: callPolicy,
+            previewMediaStore: this.previewMediaStore,
+            publicBaseUrl: this.publicBaseUrl,
             withFileWriteLock: (p, fn) => this.withFileWriteLock(p, fn, wsCtx.workspace),
             onBeforeWrite: (committedPath) => {
               callOptions?.onBeforeWrite?.(committedPath);

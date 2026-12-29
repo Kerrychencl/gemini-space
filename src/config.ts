@@ -120,6 +120,15 @@ export interface BrowserConfig {
   executablePath: string | null;
 }
 
+export interface CfTunnelServerConfig {
+  enabled: boolean;
+  relayBaseUrl: string;
+  relayTokenEnv: string;
+  relayToken: string;
+  pingIntervalMs: number;
+  pongTimeoutMs: number;
+}
+
 export interface ServerConfig {
   configDir: string;
   stateDir: string;
@@ -137,6 +146,7 @@ export interface ServerConfig {
   workspaces?: Record<string, WorkspaceProfileConfig>;
   mcpHub?: McpHubConfig;
   browser?: BrowserConfig;
+  cfTunnel?: CfTunnelServerConfig;
   ui: { enabled: boolean };
   activity: { enabled: boolean; maxCalls: number };
   logging: LoggingConfig;
@@ -330,6 +340,20 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): ServerConfig {
       idleCloseMs: stored.browser.idleCloseMs,
       maxTextChars: stored.browser.maxTextChars,
       executablePath: env.DEVSPACE_BROWSER_EXECUTABLE?.trim() || stored.browser.executablePath,
+    },
+    cfTunnel: {
+      enabled: env.DEVSPACE_CF_TUNNEL_ENABLED === "1"
+        ? true
+        : env.DEVSPACE_CF_TUNNEL_ENABLED === "0"
+          ? false
+          : stored.cfTunnel.enabled,
+      relayBaseUrl: (env.DEVSPACE_CF_TUNNEL_URL?.trim() || stored.cfTunnel.relayBaseUrl).replace(/\/+$/, ""),
+      relayTokenEnv: stored.cfTunnel.relayTokenEnv,
+      relayToken: env.DEVSPACE_CF_TUNNEL_TOKEN?.trim()
+        || (stored.cfTunnel.relayTokenEnv && env[stored.cfTunnel.relayTokenEnv]?.trim())
+        || stored.cfTunnel.relayToken,
+      pingIntervalMs: stored.cfTunnel.pingIntervalMs,
+      pongTimeoutMs: stored.cfTunnel.pongTimeoutMs,
     },
     ui: {
       enabled: stored.ui.enabled,

@@ -10,6 +10,12 @@ import {
 } from "./browser-egress-proxy.js";
 import type { BrowserConfig } from "./config.js";
 import { parseImageHeader } from "./multimodal.js";
+import {
+  auditPreviewVisual,
+  type PreviewDomAudit,
+  type PreviewMediaStore,
+  type PreviewVisualAudit,
+} from "./preview-media-store.js";
 import { redactSecrets, resolveSafePath, type PathGuardPolicy } from "./security.js";
 
 export const MAX_PREVIEW_STEPS = 10;
@@ -44,6 +50,8 @@ export interface PreviewWebExecutionContext {
   readOnlyScreenshotBlockedReason?: string | null;
   withFileWriteLock?: <T>(filePath: string, fn: () => Promise<T>) => Promise<T>;
   onBeforeWrite?: (safePath: string) => void;
+  previewMediaStore?: PreviewMediaStore;
+  publicBaseUrl?: string;
 }
 
 interface PlaywrightModuleLike {
@@ -460,12 +468,63 @@ export class BrowserPreviewManager {
         const doc = (globalThis as any).document;
         return String(doc?.body?.innerText ?? "");
       });
+      const domAudit = await page.evaluate(() => {
+        // eslint-disable-next-line @typescript-eslint/no-explicit-any
+        const g = globalThis as any;
+        const doc = g.document;
+        const docEl = doc?.documentElement;
+        const scrollWidth = Number(docEl?.scrollWidth ?? 0);
+        const clientWidth = Number(docEl?.clientWidth ?? 0);
+        const scrollHeight = Number(docEl?.scrollHeight ?? 0);
+        const clientHeight = Number(docEl?.clientHeight ?? 0);
+        const horizontalOverflowPx = Math.max(0, scrollWidth - clientWidth);
+        const imgs = Array.from(doc?.querySelectorAll?.("img") ?? []);
+        let brokenImages = 0;
+        for (const img of imgs) {
+          // eslint-disable-next-line @typescript-eslint/no-explicit-any
+          const im = img as any;
+          if (im && im.complete && Number(im.naturalWidth ?? 0) === 0) {
+            brokenImages++;
+          }
+        }
+        const interactives = Array.from(doc?.querySelectorAll?.("button, a, input, select, textarea") ?? []);
+        let clippedInteractiveCount = 0;
+        for (const el of interactives) {
+          // eslint-disable-next-line @typescript-eslint/no-explicit-any
+          const rect = (el as any)?.getBoundingClientRect?.();
+          if (rect && rect.width > 0 && rect.height > 0 && clientWidth > 0 && rect.right > clientWidth + 2) {
+            clippedInteractiveCount++;
+          }
+        }
+        const warnings: string[] = [];
+        if (horizontalOverflowPx > 4) {
+          warnings.push(`horizontal_overflow:${horizontalOverflowPx}px`);
+        }
+        if (brokenImages > 0) {
+          warnings.push(`broken_images:${brokenImages}`);
+        }
+        if (clippedInteractiveCount > 0) {
+          warnings.push(`clipped_interactive:${clippedInteractiveCount}`);
+        }
+        return {
+          scrollWidth,
+          clientWidth,
+          scrollHeight,
+          clientHeight,
+          horizontalOverflowPx,
+          brokenImages,
+          clippedInteractiveCount,
+          warnings,
+        };
+      }) as PreviewDomAudit;
       const redactedText = redactSecrets(rawVisibleText.trim());
       const truncatedText = redactedText.length > maxTextChars
         ? `${redactedText.slice(0, maxTextChars)}\n... [truncated ${redactedText.length - maxTextChars} chars]`
         : redactedText;
 
       let screenshotInfo = "";
+      let previewUrlInfo = "";
+      let visualAudit: PreviewVisualAudit | undefined;
       if (safeScreenshotPath) {
         const pngBuffer = await page.screenshot({
           fullPage: Boolean(args.FullPage),
@@ -484,6 +543,30 @@ export class BrowserPreviewManager {
         const meta = parseImageHeader(pngBuffer, "image/png");
         const dims = meta.width && meta.height ? `${meta.width}x${meta.height}` : "unknown";
         screenshotInfo = `${safeScreenshotPath} (${dims}, ${pngBuffer.byteLength} bytes)`;
+        visualAudit = auditPreviewVisual({
+          pngBuffer,
+          visibleText: rawVisibleText,
+          domAudit,
+        });
+        if (ctx.previewMediaStore) {
+          const registered = ctx.previewMediaStore.register({
+            filePath: safeScreenshotPath,
+            title: title || redactUrlForSummary(finalUrl),
+            width: meta.width ?? undefined,
+            height: meta.height ?? undefined,
+            visualAudit,
+            domAudit,
+          });
+          const base = (ctx.publicBaseUrl ?? "").replace(/\/+$/, "");
+          previewUrlInfo = base
+            ? `${base}/web/preview/${registered.signedToken}`
+            : `/web/preview/${registered.signedToken}`;
+        }
+      } else {
+        visualAudit = auditPreviewVisual({
+          visibleText: rawVisibleText,
+          domAudit,
+        });
       }
 
       this.scheduleIdleClose();
@@ -497,6 +580,19 @@ export class BrowserPreviewManager {
 
       if (screenshotInfo) {
         sections.push(`Screenshot: ${screenshotInfo}`);
+      }
+      if (previewUrlInfo) {
+        sections.push(`Preview URL: ${previewUrlInfo}`);
+      }
+      if (visualAudit) {
+        const auditLines = [`Visual/DOM Audit: ${visualAudit.summary}`];
+        if (visualAudit.layoutWarnings.length > 0) {
+          auditLines.push(`  Layout Warnings: ${visualAudit.layoutWarnings.join(", ")}`);
+        }
+        if (visualAudit.privacyWarnings.length > 0) {
+          auditLines.push(`  Privacy Warnings: ${visualAudit.privacyWarnings.join(", ")}`);
+        }
+        sections.push(auditLines.join("\n"));
       }
 
       if (consoleLogs.length > 0) {

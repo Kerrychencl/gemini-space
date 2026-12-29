@@ -262,7 +262,7 @@ test("manage_plan /web/ integration: GET /api/plans, HTML XSS escaping, and SSE 
     const htmlRes = await fetch(`${baseUrl}/`, { headers: { Cookie: cookie } });
     assert.equal(htmlRes.status, 200);
     const html = await htmlRes.text();
-    assert.ok(html.includes("Active Plans / 執行計畫"));
+    assert.ok(html.includes("執行計畫") && html.includes('id="active-plans-panel"'));
     assert.ok(!html.includes("<script>alert(1)</script>"));
     assert.ok(html.includes("&lt;script&gt;alert(1)&lt;/script&gt;"));
     assert.ok(!html.includes("<img src=x onerror=alert(1)>"));

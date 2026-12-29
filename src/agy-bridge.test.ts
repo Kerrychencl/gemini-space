@@ -69,6 +69,8 @@ test("config schema accepts legacy Synrex keys and defaults refreshTokenGraceSec
     "run_command",
     "manage_task",
     "manage_plan",
+    "ask_user_choice",
+    "local_memory",
     "preview_web",
     "batch_search",
     "apply_edits",
