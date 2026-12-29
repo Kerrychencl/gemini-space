@@ -116,11 +116,12 @@ function normalizeCommand(raw: string | undefined): Command {
 }
 
 async function runServe(): Promise<void> {
-  const { app, config, bridge, close } = await createServer();
+  const { app, config, bridge, onListening, close } = await createServer();
   const httpServer = app.listen(config.listenPort, config.host, () => {
     const addr = httpServer.address();
     const actualPort = typeof addr === "object" && addr ? addr.port : config.listenPort;
     bridge.setServerPort(actualPort);
+    onListening?.(actualPort);
     console.log(`devspace agy-bridge listening on http://${config.host}:${actualPort}/mcp`);
     console.log(`public base url: ${config.publicBaseUrl}`);
     console.log(`agy binary: ${config.agy.bin}`);

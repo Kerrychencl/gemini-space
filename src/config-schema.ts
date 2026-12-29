@@ -15,6 +15,8 @@ export const DEFAULT_AGY_EXPOSED_TOOLS = [
   "run_command",
   "manage_task",
   "manage_plan",
+  "ask_user_choice",
+  "local_memory",
   "preview_web",
   "batch_search",
   "apply_edits",
@@ -173,6 +175,15 @@ const browserConfigSchema = z.object({
   executablePath: z.string().trim().min(1).nullable().default(null),
 }).passthrough().prefault({});
 
+const cfTunnelConfigSchema = z.object({
+  enabled: z.boolean().default(false),
+  relayBaseUrl: z.string().trim().default(""),
+  relayTokenEnv: z.string().trim().default(""),
+  relayToken: z.string().trim().default(""),
+  pingIntervalMs: z.number().int().min(5_000).max(120_000).default(15_000),
+  pongTimeoutMs: z.number().int().min(2_000).max(60_000).default(8_000),
+}).passthrough().prefault({});
+
 const uiConfigSchema = z.object({
   enabled: z.boolean().default(true),
 }).passthrough().prefault({});
@@ -230,6 +241,7 @@ export const devspaceConfigSchema = z.object({
   diagnostics: diagnosticsConfigSchema,
   mcpHub: mcpHubConfigSchema,
   browser: browserConfigSchema,
+  cfTunnel: cfTunnelConfigSchema,
   ui: uiConfigSchema,
   activity: activityConfigSchema,
   logging: loggingConfigSchema,

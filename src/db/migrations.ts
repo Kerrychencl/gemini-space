@@ -120,6 +120,15 @@ export function migrateDatabase(sqlite: SqliteDatabase): void {
 
       create index if not exists checkpoints_created_idx
         on checkpoints(created_at desc, id desc);
+
+      create table if not exists web_extension_tokens (
+        token_hash text primary key,
+        created_at text not null,
+        expires_at integer not null
+      );
+
+      create index if not exists web_extension_tokens_expires_at_idx
+        on web_extension_tokens(expires_at);
     `);
 
     const snapCols = sqlite

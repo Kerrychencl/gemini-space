@@ -1,0 +1,49 @@
+{
+  "manifest_version": 3,
+  "name": "DevSpace Governance",
+  "version": "1.0.0",
+  "description": "Gemini Web 治理懸浮面板與側邊監控欄：即時管理寫入暫停、權限檔位、工作區鎖定、待審批操作與互動選擇卡。",
+  "permissions": [
+    "storage",
+    "sidePanel"
+  ],
+  "host_permissions": [
+    "http://127.0.0.1:7676/*",
+    "http://localhost:7676/*"
+  ],
+  "optional_host_permissions": [
+    "https://*/*",
+    "http://*/*"
+  ],
+  "action": {
+    "default_popup": "popup.html",
+    "default_title": "DevSpace Governance"
+  },
+  "side_panel": {
+    "default_path": "sidepanel.html"
+  },
+  "background": {
+    "service_worker": "background.js",
+    "type": "module"
+  },
+  "content_scripts": [
+    {
+      "matches": [
+        "https://gemini.google.com/*"
+      ],
+      "js": [
+        "shared-ui.js",
+        "content.js"
+      ],
+      "run_at": "document_idle"
+    }
+  ],
+  "commands": {
+    "toggle_devspace_drawer": {
+      "suggested_key": {
+        "default": "Alt+Shift+D"
+      },
+      "description": "展開/收合 DevSpace 治理懸浮面板"
+    }
+  }
+}

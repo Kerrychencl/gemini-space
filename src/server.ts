@@ -1,4 +1,4 @@
-import { randomUUID } from "node:crypto";
+import { createHmac, randomUUID } from "node:crypto";
 import { realpath } from "node:fs/promises";
 import { fileURLToPath } from "node:url";
 import { mcpAuthRouter, getOAuthProtectedResourceMetadataUrl } from "@modelcontextprotocol/sdk/server/auth/router.js";
@@ -12,6 +12,8 @@ import express, { type NextFunction, type Request, type Response } from "express
 import { ActivityStore } from "./activity-store.js";
 import { createActivityWebRouter, type ActivityWebRouter, WORKSPACE_WEB_PATH } from "./activity-web.js";
 import { AgyBridge, buildServerInstructions, type BridgeToolCallResult } from "./agy-bridge.js";
+import { CfTunnelClient } from "./cf-tunnel.js";
+import { ChoiceStore } from "./choice-store.js";
 import { CodeModeManager, codeModeToolDefinitions } from "./code-mode.js";
 import { loadConfig, type ServerConfig } from "./config.js";
 import { openDatabase } from "./db/client.js";
@@ -19,6 +21,8 @@ import { HitlGate } from "./hitl-gate.js";
 import { logEvent, requestIp, requestPath } from "./logger.js";
 import { McpHubManager } from "./mcp-hub.js";
 import { SingleUserOAuthProvider } from "./oauth-provider.js";
+import { PreviewMediaStore } from "./preview-media-store.js";
+import { ProjectMemoryStore } from "./project-memory.js";
 import { redactSecrets, registerRuntimeSecret } from "./security.js";
 import { shutdownHttpServer } from "./server-shutdown.js";
 import { SkillRegistry } from "./skills.js";
@@ -30,6 +34,7 @@ export interface RunningServer {
   app: express.Express;
   config: ServerConfig;
   bridge: AgyBridge;
+  onListening?: (actualPort: number) => void;
   close(): Promise<void>;
 }
 
@@ -43,6 +48,7 @@ export async function createServer(
 ): Promise<RunningServer> {
   registerRuntimeSecret(config.oauth.ownerToken);
   registerRuntimeSecret(config.agy.multimodal?.visionApi.apiKey);
+  registerRuntimeSecret(config.cfTunnel?.relayToken);
   const app = express();
   if (config.logging.trustProxy !== false) {
     app.set("trust proxy", config.logging.trustProxy);
@@ -154,6 +160,14 @@ export async function createServer(
     : undefined;
   const snapshotStore = new SnapshotStore(sharedDb);
   const checkpointStore = new CheckpointStore(sharedDb, snapshotStore);
+  const choiceStore = new ChoiceStore();
+  const projectMemory = new ProjectMemoryStore(config.stateDir);
+  const previewMediaStore = new PreviewMediaStore({
+    signingSecret: createHmac("sha256", config.oauth.ownerToken)
+      .update("devspace-preview-media-v1")
+      .digest("hex"),
+    ttlSeconds: Math.max(300, config.agy.multimodal?.previewTtlSeconds ?? 1_800),
+  });
   const bridge = options.bridge ?? new AgyBridge(config.agy, config.logging, {
     security: config.security,
     diagnostics: config.diagnostics,
@@ -161,6 +175,10 @@ export async function createServer(
     hitl: hitlGate,
     snapshotStore,
     checkpointStore,
+    choiceStore,
+    projectMemory,
+    previewMediaStore,
+    publicBaseUrl: config.publicBaseUrl,
     browser: config.browser,
     selfServerPort: config.listenPort,
   });
@@ -217,16 +235,42 @@ export async function createServer(
     }),
   );
 
+  const cfTunnel = config.cfTunnel?.enabled && config.cfTunnel.relayBaseUrl && config.cfTunnel.relayToken
+    ? new CfTunnelClient({
+      enabled: true,
+      relayBaseUrl: config.cfTunnel.relayBaseUrl,
+      relayToken: config.cfTunnel.relayToken,
+      localBaseUrl: `http://127.0.0.1:${config.listenPort}`,
+      pingIntervalMs: config.cfTunnel.pingIntervalMs,
+      pongTimeoutMs: config.cfTunnel.pongTimeoutMs,
+    })
+    : undefined;
+
   let webRouter: ActivityWebRouter | undefined;
   if (config.ui.enabled && activityStore) {
     webRouter = createActivityWebRouter({
       ownerToken: config.oauth.ownerToken,
       activity: activityStore,
+      sqlite: sharedDb.sqlite,
+      extraAllowedHosts: config.cfTunnel?.enabled && config.cfTunnel.relayBaseUrl
+        ? [config.cfTunnel.relayBaseUrl]
+        : undefined,
       hitl: hitlGate,
       snapshotStore,
       checkpointStore,
       planStore: bridge.getPlanStore(),
+      choiceStore: bridge.getChoiceStore(),
+      previewMediaStore: bridge.getPreviewMediaStore() ?? previewMediaStore,
       workspace: config.agy.workspace,
+      getWorkspaceState: () => bridge.getWorkspaceState(),
+      setWorkspaceLock: (ws, locked) => bridge.setActiveWorkspaceLock(ws, locked),
+      getCfTunnelStatus: () => cfTunnel?.getStatus() ?? {
+        enabled: false,
+        connected: false,
+        relayBaseUrl: config.cfTunnel?.relayBaseUrl ?? "",
+        reconnects: 0,
+        requestsProxied: 0,
+      },
       pathGuardPolicy: bridge.getWebPathGuardPolicy(),
       withPathWriteLock: (p, fn) => bridge.withPathWriteLock(p, fn),
       listRunningTasks: () => bridge.listRunningTasks(),
@@ -259,6 +303,10 @@ export async function createServer(
     app.use(WORKSPACE_WEB_PATH, webRouter);
   }
 
+  app.get("/favicon.ico", (_req, res) => {
+    res.status(204).end();
+  });
+
   app.get("/healthz", (_req, res) => {
     res.json({
       ok: true,
@@ -270,7 +318,15 @@ export async function createServer(
       webUi: config.ui.enabled,
       writesPaused: bridge.isWritesPaused(),
       securityProfile: bridge.getSecurityProfile(),
+      workspaceState: bridge.getWorkspaceState(),
       mcpHub: mcpHub.getHealthSnapshot(),
+      cfTunnel: cfTunnel?.getStatus() ?? {
+        enabled: false,
+        connected: false,
+        relayBaseUrl: config.cfTunnel?.relayBaseUrl ?? "",
+        reconnects: 0,
+        requestsProxied: 0,
+      },
     });
   });
 
@@ -420,9 +476,18 @@ export async function createServer(
     app,
     config,
     bridge,
+    ...(cfTunnel
+      ? {
+        onListening: (actualPort: number) => {
+          cfTunnel.setLocalBaseUrl(`http://127.0.0.1:${actualPort}`);
+          cfTunnel.start();
+        },
+      }
+      : {}),
     close: () => {
       closePromise ??= (async () => {
         webRouter?.close();
+        await cfTunnel?.stop();
         await codeMode?.close();
         await mcpHub.closeAll();
         if (ownsBridge) {
@@ -472,11 +537,12 @@ async function isMainModule(): Promise<boolean> {
 }
 
 if (await isMainModule()) {
-  const { app, config, bridge, close } = await createServer();
+  const { app, config, bridge, onListening, close } = await createServer();
   const httpServer = app.listen(config.listenPort, config.host, () => {
     const addr = httpServer.address();
     const actualPort = typeof addr === "object" && addr ? addr.port : config.listenPort;
     bridge.setServerPort(actualPort);
+    onListening?.(actualPort);
     console.log(`devspace agy-bridge listening on http://${config.host}:${actualPort}/mcp`);
     console.log(`public base url: ${config.publicBaseUrl}`);
     if (config.ui.enabled) {

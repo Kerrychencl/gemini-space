@@ -570,7 +570,7 @@ test("Stage 2: apply_edits reports touched symbols and detects/recovers interrup
 
   const webHtml = await (await fetch(`${baseUrl}/web/`, { headers: { cookie } })).text();
   assert.match(webHtml, /id="pending-writes-banner"/);
-  assert.match(webHtml, /PENDING/);
+  assert.match(webHtml, /未完成|PENDING/);
 
   // 4. Undoing the pending checkpoint transitions it to 'aborted' and clears pending list
   await ckptStore.undoCheckpoint(pendingMeta.id, {
