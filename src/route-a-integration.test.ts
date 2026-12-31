@@ -4,6 +4,7 @@ import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
+import { ActivityStore } from "./activity-store.js";
 import { DEFAULT_AGY_EXPOSED_TOOLS } from "./config-schema.js";
 import type { ServerConfig } from "./config.js";
 import { createServer } from "./server.js";
@@ -467,4 +468,103 @@ test("Route A regressions: locked allowedWriteGlobs anti-bypass, cfTunnel CSRF a
     headers: { Authorization: `Bearer ${persistedToken}` },
   });
   assert.equal(persistedCheck.status, 200, "extension token must remain valid after server restart via SQLite");
+  const persistedJson = (await persistedCheck.json()) as {
+    ok: boolean;
+    recentCalls: Array<{ tool: string; label: string; summary: string; durationMs: number; isError: boolean }>;
+  };
+  assert.equal(persistedJson.ok, true);
+  assert.ok(Array.isArray(persistedJson.recentCalls), "ext/state must include recentCalls array");
+
+  // Record a tool call with a secret-like token and verify recentCalls exposes human label + redacts secrets
+  const testActivity = new ActivityStore(cfg.stateDir);
+  try {
+    testActivity.recordCall({
+      mcpSessionId: "sess-recent-1",
+      tool: "read_file",
+      args: { Path: "/workspace/demo/src/app.ts" },
+      outputText: "ok",
+      durationMs: 42,
+      isError: false,
+    });
+    testActivity.recordCall({
+      mcpSessionId: "sess-recent-1",
+      tool: "run_command",
+      args: {
+        toolSummary: "Deploy with token ghp_1234567890abcdefghijklmnopqrstuvwx",
+        CommandLine: "echo ghp_1234567890abcdefghijklmnopqrstuvwx",
+      },
+      outputText: "done",
+      durationMs: 1200,
+      isError: false,
+    });
+    testActivity.recordCall({
+      mcpSessionId: "sess-recent-1",
+      tool: "manage_plan",
+      args: { Action: "set", Goal: "重構認證模組" },
+      outputText: "ok",
+      durationMs: 15,
+      isError: false,
+    });
+    testActivity.recordCall({
+      mcpSessionId: "sess-recent-1",
+      tool: "preview_web",
+      args: { Url: "https://example.com/demo" },
+      outputText: "ok",
+      durationMs: 250,
+      isError: false,
+    });
+    testActivity.recordCall({
+      mcpSessionId: "sess-recent-1",
+      tool: "apply_edits",
+      args: { edits: [{ path: "/workspace/demo/src/foo.ts", hunks: [] }] },
+      outputText: "ok",
+      durationMs: 35,
+      isError: false,
+    });
+    testActivity.recordCall({
+      mcpSessionId: "sess-recent-1",
+      tool: "write_file",
+      args: { Path: "/workspace/demo/src/huge.ts", Content: "x".repeat(9000) },
+      outputText: "ok",
+      durationMs: 60,
+      isError: false,
+    });
+  } finally {
+    testActivity.close();
+  }
+
+  const recentRes = await fetch(`${baseUrl}/web/api/ext/state`, {
+    headers: { Authorization: `Bearer ${persistedToken}` },
+  });
+  assert.equal(recentRes.status, 200);
+  const recentJson = (await recentRes.json()) as {
+    recentCalls: Array<{ tool: string; label: string; summary: string; durationMs: number; isError: boolean }>;
+  };
+  assert.ok(recentJson.recentCalls.length >= 6);
+  const byTool = new Map(recentJson.recentCalls.map((c) => [c.tool, c]));
+  assert.equal(byTool.get("run_command")?.label, "執行指令");
+  assert.ok(!byTool.get("run_command")!.summary.includes("ghp_1234567890"), "recentCalls summary must redact secrets");
+  assert.equal(byTool.get("read_file")?.label, "讀取檔案");
+  assert.equal(byTool.get("read_file")?.summary, "src/app.ts");
+  assert.equal(byTool.get("manage_plan")?.label, "更新計畫");
+  assert.equal(byTool.get("manage_plan")?.summary, "重構認證模組");
+  assert.equal(byTool.get("preview_web")?.label, "預覽網頁");
+  assert.equal(byTool.get("preview_web")?.summary, "https://example.com/demo");
+  assert.equal(byTool.get("apply_edits")?.label, "多檔原子修改");
+  assert.equal(byTool.get("apply_edits")?.summary, "src/foo.ts");
+  assert.equal(byTool.get("write_file")?.label, "寫入檔案");
+  assert.equal(byTool.get("write_file")?.summary, "src/huge.ts");
+
+  // Extension Bearer token must pass auth + CSRF when invoking POST /web/api/tasks/kill
+  const killRes = await fetch(`${baseUrl}/web/api/tasks/kill`, {
+    method: "POST",
+    headers: {
+      Authorization: `Bearer ${persistedToken}`,
+      "Content-Type": "application/json",
+    },
+    body: JSON.stringify({ sessionId: "none", taskId: "none" }),
+  });
+  assert.equal(killRes.status, 404, "extension bearer token should reach kill handler (404 for unknown task, not 401/403)");
+  const killJson = (await killRes.json()) as { ok: boolean };
+  assert.equal(killJson.ok, false);
 });

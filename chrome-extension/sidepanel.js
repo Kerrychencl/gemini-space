@@ -6,6 +6,8 @@ const {
   renderChoicesSection,
   renderApprovalsSection,
   renderPlansSection,
+  renderRunningTasksSection,
+  renderRecentActivitySection,
   renderPreviewsSection,
 } = globalThis.DevSpaceSharedUI;
 
@@ -30,6 +32,17 @@ const SP_CLS = {
   planSteps: "steps",
   stepStatus: "badge",
   link: "link",
+  progressWrap: "progress-wrap",
+  progressTrack: "progress-track",
+  progressFill: "progress-fill",
+  taskTail: "task-tail",
+  taskDetails: "task-details",
+  codeBox: "code-box",
+  recentRow: "recent-row",
+  recentDot: "recent-dot",
+  recentLabel: "recent-label",
+  recentSummary: "recent-summary",
+  recentMeta: "recent-meta",
 };
 
 const headerRoot = document.getElementById("headerRoot");
@@ -41,6 +54,7 @@ let actionError = null;
 let lastStateJson = "";
 let pollTimer = null;
 const choiceDrafts = createDraftStore();
+const openTaskDetails = new Set();
 
 function handleActionSuccess() {
   actionError = null;
@@ -52,14 +66,6 @@ function handleActionError(msg) {
   actionError = String(msg || "操作失敗");
   lastStateJson = "";
   renderAll();
-}
-
-function createSection(titleText) {
-  const sec = document.createElement("section");
-  const h2 = document.createElement("h2");
-  h2.textContent = titleText;
-  sec.appendChild(h2);
-  return sec;
 }
 
 function renderHeader(sharedOpts) {
@@ -129,6 +135,7 @@ function renderMain(sharedOpts) {
   const approvals = Array.isArray(lastState.pendingApprovals) ? lastState.pendingApprovals : [];
   const plans = Array.isArray(lastState.plans) ? lastState.plans : [];
   const tasks = Array.isArray(lastState.runningTasks) ? lastState.runningTasks : [];
+  const recentCalls = Array.isArray(lastState.recentCalls) ? lastState.recentCalls : [];
   const previews = Array.isArray(lastState.previews) ? lastState.previews : [];
 
   if (
@@ -136,11 +143,12 @@ function renderMain(sharedOpts) {
     approvals.length === 0 &&
     plans.length === 0 &&
     tasks.length === 0 &&
+    recentCalls.length === 0 &&
     previews.length === 0
   ) {
     const quiet = document.createElement("div");
     quiet.className = "quiet-empty";
-    quiet.textContent = "目前無待處理項目或進行中任務。";
+    quiet.textContent = "目前無待處理項目或近期活動。";
     mainRoot.appendChild(quiet);
     return;
   }
@@ -151,31 +159,14 @@ function renderMain(sharedOpts) {
   const approvalSec = renderApprovalsSection(approvals, sharedOpts);
   if (approvalSec) mainRoot.appendChild(approvalSec);
 
+  const taskSec = renderRunningTasksSection(tasks, sharedOpts);
+  if (taskSec) mainRoot.appendChild(taskSec);
+
   const planSec = renderPlansSection(plans, sharedOpts);
   if (planSec) mainRoot.appendChild(planSec);
 
-  // Running Tasks (sidepanel-specific)
-  if (tasks.length > 0) {
-    const taskSec = createSection(`執行中任務 (${tasks.length})`);
-    for (const task of tasks) {
-      const card = document.createElement("div");
-      card.className = "card";
-      const row = document.createElement("div");
-      row.className = "row";
-      const idEl = document.createElement("strong");
-      idEl.textContent = task.backgrounded ? `${task.taskId}（背景）` : task.taskId;
-      const elapsed = document.createElement("span");
-      elapsed.className = "muted";
-      elapsed.textContent = `${Math.round((task.elapsedMs || 0) / 1000)}s`;
-      row.append(idEl, elapsed);
-
-      const cmd = document.createElement("code");
-      cmd.textContent = task.commandLine || "";
-      card.append(row, cmd);
-      taskSec.appendChild(card);
-    }
-    mainRoot.appendChild(taskSec);
-  }
+  const recentSec = renderRecentActivitySection(recentCalls, sharedOpts);
+  if (recentSec) mainRoot.appendChild(recentSec);
 
   const previewSec = renderPreviewsSection(previews, sharedOpts);
   if (previewSec) mainRoot.appendChild(previewSec);
@@ -187,6 +178,7 @@ function renderAll() {
     radioPrefix: "sp_choice",
     approvalTimePrefix: "剩餘 ",
     includeDimensions: true,
+    openTaskDetails,
     onSuccess: handleActionSuccess,
     onError: handleActionError,
   };

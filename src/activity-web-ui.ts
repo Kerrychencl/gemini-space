@@ -310,6 +310,12 @@ export function renderDashboardHtml(data: DashboardRenderData): string {
     ? `<p class="empty">目前沒有進行中的計畫。</p>`
     : data.plans
         .map((p) => {
+          const totalSteps = p.steps.length;
+          const doneSteps = p.steps.filter((s) => s.status === "done").length;
+          const pct = totalSteps > 0 ? Math.round((doneSteps / totalSteps) * 100) : 0;
+          const progressHtml = totalSteps > 0
+            ? `<div class="progress-wrap"><div class="progress-track"><div class="progress-fill" style="width:${pct}%"></div></div><span class="meta">${doneSteps}/${totalSteps} (${pct}%)</span></div>`
+            : "";
           const stepsHtml = p.steps.length === 0
             ? `<p class="empty">尚無步驟紀錄。</p>`
             : `<ul class="plan-steps">${p.steps
@@ -328,6 +334,7 @@ export function renderDashboardHtml(data: DashboardRenderData): string {
     <strong class="row-title">${escHtml(p.goal || "未命名計畫")}</strong>
     <span class="meta"><code>${escHtml(p.sessionId.slice(0, 8))}</code> · ${escHtml(p.updatedAt.replace("T", " ").slice(0, 19))}</span>
   </div>
+  ${progressHtml}
   ${stepsHtml}
   ${findingsHtml}
 </div>`;
@@ -750,6 +757,87 @@ export function renderDashboardHtml(data: DashboardRenderData): string {
     .row-link { font-weight: 600; word-break: break-all; }
     .truncate { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 420px; }
     .plan-steps { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 6px; }
+    .progress-wrap { display: flex; align-items: center; gap: 10px; margin: 4px 0 8px; }
+    .progress-track {
+      position: relative;
+      flex: 1;
+      height: 6px;
+      border-radius: 999px;
+      background: var(--surface-subtle);
+      overflow: hidden;
+    }
+    .progress-fill {
+      height: 100%;
+      border-radius: 999px;
+      background: var(--accent);
+      transition: width 220ms ease;
+    }
+    .progress-fill.indeterminate {
+      position: absolute;
+      width: 38%;
+      animation: ds-indeterminate 1.4s ease-in-out infinite;
+    }
+    @keyframes ds-indeterminate {
+      0% { left: -38%; }
+      50% { left: 45%; }
+      100% { left: 100%; }
+    }
+    @media (prefers-reduced-motion: reduce) {
+      .progress-fill.indeterminate { animation: none; left: 0; width: 100%; opacity: 0.45; }
+    }
+    .task-tail {
+      margin: 4px 0 6px;
+      padding: 8px 10px;
+      border-radius: var(--r-control);
+      background: var(--surface-subtle);
+      color: var(--ink-muted);
+      font-size: var(--fs-xs);
+      white-space: pre-wrap;
+      word-break: break-word;
+      max-height: 84px;
+      overflow: auto;
+    }
+    .task-details { margin-top: 4px; }
+    .task-details summary {
+      cursor: pointer;
+      font-size: var(--fs-xs);
+      color: var(--ink-muted);
+      user-select: none;
+    }
+    .task-details .code-box { margin-top: 6px; margin-bottom: 0; }
+    .recent-row {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      padding: 6px 0;
+      border-top: 1px solid var(--border);
+      font-size: var(--fs-sm);
+    }
+    .recent-row:first-child { border-top: 0; padding-top: 0; }
+    .recent-row:last-child { padding-bottom: 0; }
+    .recent-dot {
+      width: 7px;
+      height: 7px;
+      border-radius: 50%;
+      flex-shrink: 0;
+      background: var(--ok);
+    }
+    .recent-dot.err { background: var(--danger); }
+    .recent-label { font-weight: 600; flex-shrink: 0; }
+    .recent-summary {
+      color: var(--ink-muted);
+      font-size: var(--fs-xs);
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+      flex: 1;
+      min-width: 0;
+    }
+    .recent-meta {
+      color: var(--ink-muted);
+      font-size: var(--fs-xs);
+      flex-shrink: 0;
+    }
     .plan-step { display: flex; align-items: baseline; gap: 8px; font-size: var(--fs-sm); }
     .step-tag {
       font-family: var(--font-mono);
@@ -996,8 +1084,13 @@ export function renderDashboardHtml(data: DashboardRenderData): string {
           <div id="live-tasks"><p class="empty">目前沒有執行中的指令。</p></div>
         </section>
 
+        <section id="recent-activity-panel" class="card" hidden>
+          <div class="card-head"><h2>最近動態</h2></div>
+          <div id="live-recent"><p class="empty">尚無近期動態。</p></div>
+        </section>
+
         <div id="desk-quiet-empty" class="quiet-empty"${pendingCount > 0 || data.plans.length > 0 ? " hidden" : ""}>
-          目前沒有待確認事項或進行中的任務。當 Gemini 提出選擇卡、高風險審批或執行計畫時，會即時顯示在這裡。
+          目前沒有待確認事項或進行中的任務。當 Gemini 執行工具、提出選擇卡、高風險審批或執行計畫時，會即時顯示在這裡。
         </div>
       </div>
     </div>
@@ -1149,6 +1242,8 @@ export function renderDashboardHtml(data: DashboardRenderData): string {
       const liveSessions = document.getElementById("live-sessions");
       const liveTasks = document.getElementById("live-tasks");
       const runningTasksPanel = document.getElementById("running-tasks-panel");
+      const liveRecent = document.getElementById("live-recent");
+      const recentActivityPanel = document.getElementById("recent-activity-panel");
       const liveApprovals = document.getElementById("live-approvals");
       const pendingApprovalsPanel = document.getElementById("pending-approvals-panel");
       const liveMcpHub = document.getElementById("live-mcp-hub");
@@ -1186,7 +1281,7 @@ export function renderDashboardHtml(data: DashboardRenderData): string {
       const workspacePathSummary = document.getElementById("workspace-path-summary");
       const cfTunnelSummary = document.getElementById("cf-tunnel-summary");
       let pairingTimer = null;
-      let latestState = { plans: ${data.plans.length}, choices: ${pendingChoices.length}, approvals: ${pendingApprovals.length}, tasks: 0 };
+      let latestState = { plans: ${data.plans.length}, choices: ${pendingChoices.length}, approvals: ${pendingApprovals.length}, tasks: 0, recent: 0 };
 
       const readErrorText = (err) => (err && err.message ? err.message : String(err || "Unknown error"));
       const showUiError = (msg) => {
@@ -1215,7 +1310,7 @@ export function renderDashboardHtml(data: DashboardRenderData): string {
           tabDeskCount.hidden = pending === 0;
         }
         if (deskQuietEmpty) {
-          const hasAnything = pending > 0 || (latestState.plans || 0) > 0 || (latestState.tasks || 0) > 0;
+          const hasAnything = pending > 0 || (latestState.plans || 0) > 0 || (latestState.tasks || 0) > 0 || (latestState.recent || 0) > 0;
           deskQuietEmpty.hidden = hasAnything;
         }
       };
@@ -1618,6 +1713,43 @@ export function renderDashboardHtml(data: DashboardRenderData): string {
       };
       if (liveMcpHub) bindHubToggleButtons(liveMcpHub);
 
+      const shortTaskId = (raw) => {
+        const s = String(raw || "");
+        const idx = s.lastIndexOf("/");
+        if (idx >= 0 && idx + 1 < s.length) return s.slice(idx + 1);
+        return s.length > 14 ? s.slice(0, 12) : s;
+      };
+
+      const compactCommand = (cmd) => {
+        const first = String(cmd || "").split(/\\r?\\n/).map((l) => l.trim()).find(Boolean) || "";
+        return first.length > 72 ? first.slice(0, 72) + "…" : first;
+      };
+
+      const tailOutput = (raw, maxLines = 3) => {
+        const lines = String(raw || "").split(/\\r?\\n/).map((l) => l.trimEnd()).filter((l) => l.trim().length > 0);
+        return lines.slice(-maxLines).join("\\n");
+      };
+
+      const formatRelativeTime = (iso) => {
+        const ts = Date.parse(String(iso || ""));
+        if (!Number.isFinite(ts)) return "";
+        const diffSec = Math.max(0, Math.floor((Date.now() - ts) / 1000));
+        if (diffSec < 5) return "剛剛";
+        if (diffSec < 60) return diffSec + "秒前";
+        const min = Math.floor(diffSec / 60);
+        if (min < 60) return min + "分鐘前";
+        const hr = Math.floor(min / 60);
+        return hr < 24 ? hr + "小時前" : Math.floor(hr / 24) + "天前";
+      };
+
+      const formatDuration = (ms) => {
+        const n = Number(ms || 0);
+        if (!Number.isFinite(n) || n < 0) return "";
+        return n >= 1000 ? (n / 1000).toFixed(1) + "s" : Math.round(n) + "ms";
+      };
+
+      const openTaskDetails = new Set();
+
       const renderTasks = (tasks) => {
         const list = Array.isArray(tasks) ? tasks : [];
         latestState.tasks = list.length;
@@ -1626,15 +1758,20 @@ export function renderDashboardHtml(data: DashboardRenderData): string {
         if (!liveTasks) return;
         liveTasks.replaceChildren();
         if (list.length === 0) {
+          openTaskDetails.clear();
           liveTasks.appendChild(el("p", "empty", "目前沒有執行中的指令。"));
           return;
         }
+        const activeKeys = new Set();
         for (const t of list) {
+          const taskKey = String(t.sessionId || "") + ":" + String(t.taskId || "");
+          activeKeys.add(taskKey);
           const card = el("div", "item-row");
           const head = el("div", "row-head");
-          head.appendChild(el("span", "tag warn", t.backgrounded ? "背景" : "等待中"));
-          head.appendChild(el("strong", "mono-title", t.commandLine));
-          head.appendChild(el("span", "meta", Math.round((t.elapsedMs || 0) / 1000) + "s · " + t.taskId));
+          head.appendChild(el("span", "tag warn", t.backgrounded ? "背景" : "執行中"));
+          const title = (t.toolSummary && String(t.toolSummary).trim()) || compactCommand(t.commandLine) || "執行中指令";
+          head.appendChild(el("strong", "row-title", title));
+          head.appendChild(el("span", "meta", Math.round((t.elapsedMs || 0) / 1000) + "s · " + shortTaskId(t.taskId)));
           const killBtn = el("button", "btn danger", "終止");
           killBtn.type = "button";
           killBtn.addEventListener("click", async () => {
@@ -1656,8 +1793,56 @@ export function renderDashboardHtml(data: DashboardRenderData): string {
           });
           head.appendChild(killBtn);
           card.appendChild(head);
-          if (t.last20Lines) card.appendChild(el("pre", "code-box", t.last20Lines));
+
+          const progWrap = el("div", "progress-wrap");
+          const progTrack = el("div", "progress-track");
+          progTrack.appendChild(el("div", "progress-fill indeterminate"));
+          progWrap.appendChild(progTrack);
+          card.appendChild(progWrap);
+
+          const tail = tailOutput(t.last20Lines, 3);
+          if (tail) card.appendChild(el("pre", "task-tail", tail));
+
+          if (t.commandLine) {
+            const det = document.createElement("details");
+            det.className = "task-details";
+            if (openTaskDetails.has(taskKey)) det.open = true;
+            det.addEventListener("toggle", () => {
+              if (det.open) openTaskDetails.add(taskKey);
+              else openTaskDetails.delete(taskKey);
+            });
+            det.appendChild(el("summary", "", "查看完整指令"));
+            det.appendChild(el("pre", "code-box", t.commandLine));
+            card.appendChild(det);
+          }
           liveTasks.appendChild(card);
+        }
+        for (const k of [...openTaskDetails]) {
+          if (!activeKeys.has(k)) openTaskDetails.delete(k);
+        }
+      };
+
+      const renderRecentCalls = (items) => {
+        const list = Array.isArray(items) ? items : [];
+        latestState.recent = list.length;
+        updateDeskSummary();
+        if (recentActivityPanel) recentActivityPanel.hidden = list.length === 0;
+        if (!liveRecent) return;
+        liveRecent.replaceChildren();
+        if (list.length === 0) {
+          liveRecent.appendChild(el("p", "empty", "尚無近期動態。"));
+          return;
+        }
+        for (const c of list) {
+          const row = el("div", "recent-row");
+          row.appendChild(el("span", c.isError ? "recent-dot err" : "recent-dot"));
+          row.appendChild(el("span", "recent-label", c.label || c.tool || "工具"));
+          const sumEl = el("span", "recent-summary", c.summary || "");
+          if (c.summary) sumEl.title = c.summary;
+          row.appendChild(sumEl);
+          const metaParts = [formatDuration(c.durationMs), formatRelativeTime(c.createdAt)].filter(Boolean);
+          row.appendChild(el("span", "recent-meta", metaParts.join(" · ")));
+          liveRecent.appendChild(row);
         }
       };
 
@@ -1728,6 +1913,17 @@ export function renderDashboardHtml(data: DashboardRenderData): string {
           card.appendChild(head);
           const steps = Array.isArray(p.steps) ? p.steps : [];
           if (steps.length > 0) {
+            const doneCount = steps.filter((s) => String(s.status || "") === "done").length;
+            const pct = Math.round((doneCount / steps.length) * 100);
+            const progWrap = el("div", "progress-wrap");
+            const progTrack = el("div", "progress-track");
+            const progFill = el("div", "progress-fill");
+            progFill.style.width = pct + "%";
+            progTrack.appendChild(progFill);
+            progWrap.appendChild(progTrack);
+            progWrap.appendChild(el("span", "meta", doneCount + "/" + steps.length + " (" + pct + "%)"));
+            card.appendChild(progWrap);
+
             const ul = el("ul", "plan-steps");
             const stMap = { done: "完成", in_progress: "進行中", skipped: "略過", failed: "失敗", pending: "待辦" };
             steps.forEach((s) => {
@@ -1953,6 +2149,7 @@ export function renderDashboardHtml(data: DashboardRenderData): string {
           if (Array.isArray(data.previews)) renderPreviews(data.previews);
           renderTasks(data.runningTasks);
           renderApprovals(data.pendingApprovals);
+          if (Array.isArray(data.recentCalls)) renderRecentCalls(data.recentCalls);
         } catch (err) {
           showUiError("解析狀態更新失敗：" + readErrorText(err));
         }

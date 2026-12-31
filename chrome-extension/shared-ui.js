@@ -375,6 +375,52 @@
     return section;
   }
 
+  const STEP_STATUS_LABELS = {
+    done: "完成",
+    in_progress: "進行中",
+    pending: "待辦",
+    skipped: "略過",
+    failed: "失敗",
+  };
+
+  function shortTaskId(raw) {
+    const s = String(raw || "");
+    const idx = s.lastIndexOf("/");
+    if (idx >= 0 && idx + 1 < s.length) return s.slice(idx + 1);
+    return s.length > 14 ? s.slice(0, 12) : s;
+  }
+
+  function compactCommand(cmd) {
+    const first = String(cmd || "").split(/\r?\n/).map((l) => l.trim()).find(Boolean) || "";
+    return first.length > 64 ? `${first.slice(0, 64)}…` : first;
+  }
+
+  function tailOutput(raw, maxLines = 3) {
+    const lines = String(raw || "")
+      .split(/\r?\n/)
+      .map((l) => l.trimEnd())
+      .filter((l) => l.trim().length > 0);
+    return lines.slice(-maxLines).join("\n");
+  }
+
+  function formatRelativeTime(iso) {
+    const ts = Date.parse(String(iso || ""));
+    if (!Number.isFinite(ts)) return "";
+    const diffSec = Math.max(0, Math.floor((Date.now() - ts) / 1000));
+    if (diffSec < 5) return "剛剛";
+    if (diffSec < 60) return `${diffSec}秒前`;
+    const min = Math.floor(diffSec / 60);
+    if (min < 60) return `${min}分鐘前`;
+    const hr = Math.floor(min / 60);
+    return hr < 24 ? `${hr}小時前` : `${Math.floor(hr / 24)}天前`;
+  }
+
+  function formatDuration(ms) {
+    const n = Number(ms || 0);
+    if (!Number.isFinite(n) || n < 0) return "";
+    return n >= 1000 ? `${(n / 1000).toFixed(1)}s` : `${Math.round(n)}ms`;
+  }
+
   function renderPlansSection(plans, opts = {}) {
     if (!Array.isArray(plans) || plans.length === 0) return null;
     const cls = opts.cls || {};
@@ -390,6 +436,22 @@
 
       const steps = Array.isArray(plan.steps) ? plan.steps : [];
       if (steps.length > 0) {
+        const doneCount = steps.filter((s) => String(s.status || "") === "done").length;
+        const pct = Math.round((doneCount / steps.length) * 100);
+        const progWrap = document.createElement("div");
+        progWrap.className = cls.progressWrap || "progress-wrap";
+        const track = document.createElement("div");
+        track.className = cls.progressTrack || "progress-track";
+        const fill = document.createElement("div");
+        fill.className = cls.progressFill || "progress-fill";
+        fill.style.width = `${pct}%`;
+        track.appendChild(fill);
+        const pctLabel = document.createElement("span");
+        pctLabel.className = cls.muted || "muted";
+        pctLabel.textContent = `${doneCount}/${steps.length} (${pct}%)`;
+        progWrap.append(track, pctLabel);
+        card.appendChild(progWrap);
+
         const ol = document.createElement("ol");
         ol.className = cls.planSteps || "steps";
         for (const step of steps) {
@@ -397,7 +459,7 @@
           const badge = document.createElement("span");
           const st = String(step.status || "pending");
           badge.className = `${cls.stepStatus || "badge"} ${st}`;
-          badge.textContent = st;
+          badge.textContent = STEP_STATUS_LABELS[st] || st;
           const text = document.createElement("span");
           text.textContent = step.note ? `${step.title} — ${step.note}` : step.title;
           li.append(badge, text);
@@ -408,6 +470,150 @@
       section.appendChild(card);
     }
 
+    return section;
+  }
+
+  function renderRunningTasksSection(tasks, opts = {}) {
+    const openTaskDetails = opts.openTaskDetails instanceof Set ? opts.openTaskDetails : null;
+    if (!Array.isArray(tasks) || tasks.length === 0) {
+      if (openTaskDetails) openTaskDetails.clear();
+      return null;
+    }
+    const cls = opts.cls || {};
+    const section = createSectionEl(cls, `執行中任務 (${tasks.length})`);
+    const activeKeys = new Set();
+
+    for (const task of tasks) {
+      const taskKey = `${task.sessionId || ""}:${task.taskId || ""}`;
+      activeKeys.add(taskKey);
+      const card = document.createElement("div");
+      card.className = cls.card || "card";
+
+      const head = document.createElement("div");
+      head.className = cls.row || "row";
+
+      const title = document.createElement("div");
+      title.className = cls.cardTitle || "card-title";
+      title.textContent =
+        (task.toolSummary && String(task.toolSummary).trim()) ||
+        compactCommand(task.commandLine) ||
+        "執行中指令";
+
+      const killBtn = document.createElement("button");
+      killBtn.type = "button";
+      killBtn.className = btnClass(cls, "danger");
+      killBtn.textContent = "終止";
+      killBtn.addEventListener("click", async () => {
+        await runAction(
+          killBtn,
+          () =>
+            apiCall("/web/api/tasks/kill", "POST", {
+              sessionId: task.sessionId,
+              taskId: task.taskId,
+            }),
+          opts,
+        );
+      });
+      head.append(title, killBtn);
+      card.appendChild(head);
+
+      const metaRow = document.createElement("div");
+      metaRow.className = cls.row || "row";
+      const statusTag = document.createElement("span");
+      statusTag.className = `${cls.stepStatus || "badge"} in_progress`;
+      statusTag.textContent = task.backgrounded ? "背景執行" : "執行中";
+      const meta = document.createElement("span");
+      meta.className = cls.muted || "muted";
+      meta.textContent = `${Math.round((task.elapsedMs || 0) / 1000)}s · ${shortTaskId(task.taskId)}`;
+      metaRow.append(statusTag, meta);
+      card.appendChild(metaRow);
+
+      const progWrap = document.createElement("div");
+      progWrap.className = cls.progressWrap || "progress-wrap";
+      const track = document.createElement("div");
+      track.className = cls.progressTrack || "progress-track";
+      const fill = document.createElement("div");
+      fill.className = `${cls.progressFill || "progress-fill"} indeterminate`;
+      track.appendChild(fill);
+      progWrap.appendChild(track);
+      card.appendChild(progWrap);
+
+      const tail = tailOutput(task.last20Lines, 3);
+      if (tail) {
+        const tailPre = document.createElement("pre");
+        tailPre.className = cls.taskTail || "task-tail";
+        tailPre.textContent = tail;
+        card.appendChild(tailPre);
+      }
+
+      if (task.commandLine) {
+        const det = document.createElement("details");
+        det.className = cls.taskDetails || "task-details";
+        if (openTaskDetails && openTaskDetails.has(taskKey)) det.open = true;
+        if (openTaskDetails) {
+          det.addEventListener("toggle", () => {
+            if (det.open) openTaskDetails.add(taskKey);
+            else openTaskDetails.delete(taskKey);
+          });
+        }
+        const sum = document.createElement("summary");
+        sum.textContent = "查看完整指令";
+        const pre = document.createElement("pre");
+        pre.className = cls.codeBox || "code-box";
+        pre.textContent = task.commandLine;
+        det.append(sum, pre);
+        card.appendChild(det);
+      }
+
+      section.appendChild(card);
+    }
+
+    if (openTaskDetails) {
+      for (const k of [...openTaskDetails]) {
+        if (!activeKeys.has(k)) openTaskDetails.delete(k);
+      }
+    }
+
+    return section;
+  }
+
+  function renderRecentActivitySection(recentCalls, opts = {}) {
+    if (!Array.isArray(recentCalls) || recentCalls.length === 0) return null;
+    const cls = opts.cls || {};
+    const section = createSectionEl(cls, `最近動態 (${recentCalls.length})`);
+
+    const card = document.createElement("div");
+    card.className = cls.card || "card";
+
+    for (const c of recentCalls) {
+      const row = document.createElement("div");
+      row.className = cls.recentRow || "recent-row";
+
+      const dot = document.createElement("span");
+      dot.className = c.isError
+        ? `${cls.recentDot || "recent-dot"} err`
+        : cls.recentDot || "recent-dot";
+
+      const label = document.createElement("span");
+      label.className = cls.recentLabel || "recent-label";
+      label.textContent = c.label || c.tool || "工具";
+
+      const summary = document.createElement("span");
+      summary.className = cls.recentSummary || "recent-summary";
+      summary.textContent = c.summary || "";
+      if (c.summary) summary.title = c.summary;
+
+      const meta = document.createElement("span");
+      meta.className = cls.recentMeta || "recent-meta";
+      meta.textContent = [formatDuration(c.durationMs), formatRelativeTime(c.createdAt)]
+        .filter(Boolean)
+        .join(" · ");
+
+      row.append(dot, label, summary, meta);
+      card.appendChild(row);
+    }
+
+    section.appendChild(card);
     return section;
   }
 
@@ -471,6 +677,8 @@
     renderChoicesSection,
     renderApprovalsSection,
     renderPlansSection,
+    renderRunningTasksSection,
+    renderRecentActivitySection,
     renderPreviewsSection,
   };
 })();

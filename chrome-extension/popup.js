@@ -3,6 +3,7 @@ const DEFAULT_SERVER_URL = "http://127.0.0.1:7676";
 const serverUrlInput = document.getElementById("serverUrl");
 const extTokenInput = document.getElementById("extToken");
 const saveTestBtn = document.getElementById("saveTestBtn");
+const openDashboardBtn = document.getElementById("openDashboardBtn");
 const openSidepanelBtn = document.getElementById("openSidepanelBtn");
 const clearTokenBtn = document.getElementById("clearTokenBtn");
 const statusBox = document.getElementById("statusBox");
@@ -84,6 +85,23 @@ saveTestBtn.addEventListener("click", async () => {
   } finally {
     saveTestBtn.disabled = false;
   }
+});
+
+openDashboardBtn.addEventListener("click", async () => {
+  const rawUrl = serverUrlInput.value.trim() || DEFAULT_SERVER_URL;
+  let parsed;
+  try {
+    parsed = new URL(rawUrl);
+  } catch {
+    setStatus("伺服器位址格式不正確，無法開啟控制台。", "err");
+    return;
+  }
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+    setStatus("僅支援 http:// 或 https:// 伺服器位址。", "err");
+    return;
+  }
+  const normalizedUrl = rawUrl.replace(/\/+$/, "").replace(/\/web$/i, "");
+  await chrome.tabs.create({ url: `${normalizedUrl}/web/` });
 });
 
 openSidepanelBtn.addEventListener("click", async () => {

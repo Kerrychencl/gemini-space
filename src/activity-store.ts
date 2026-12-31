@@ -64,6 +64,7 @@ export class ActivityStore {
   private readonly listSessionsStmt: StatementSync;
   private readonly listCallsBySessionStmt: StatementSync;
   private readonly listCallsAllStmt: StatementSync;
+  private readonly listRecentMetaStmt: StatementSync;
   private insertCount = 0;
 
   constructor(
@@ -107,6 +108,12 @@ export class ActivityStore {
     );
     this.listCallsAllStmt = this.database.sqlite.prepare(
       `select id, created_at, mcp_session_id, tool, args_json, output_preview, duration_ms, is_error
+       from mcp_activity_calls
+       order by id desc
+       limit ?`,
+    );
+    this.listRecentMetaStmt = this.database.sqlite.prepare(
+      `select id, created_at, mcp_session_id, tool, args_json, duration_ms, is_error
        from mcp_activity_calls
        order by id desc
        limit ?`,
@@ -180,6 +187,20 @@ export class ActivityStore {
       tool: String(r.tool),
       argsJson: String(r.args_json),
       outputPreview: String(r.output_preview),
+      durationMs: Number(r.duration_ms),
+      isError: Number(r.is_error) !== 0,
+    }));
+  }
+
+  listRecentCallMeta(limit = 8): Array<Omit<ActivityCallRecord, "outputPreview">> {
+    const safeLimit = Math.max(1, Math.min(limit, 500));
+    const rows = this.listRecentMetaStmt.all(safeLimit) as Array<Record<string, unknown>>;
+    return rows.map((r) => ({
+      id: Number(r.id),
+      createdAt: String(r.created_at),
+      mcpSessionId: String(r.mcp_session_id),
+      tool: String(r.tool),
+      argsJson: String(r.args_json),
       durationMs: Number(r.duration_ms),
       isError: Number(r.is_error) !== 0,
     }));

@@ -67,6 +67,7 @@ export interface ActiveWorkspaceState {
 export interface RunningTaskSnapshot {
   sessionId: string;
   taskId: string;
+  toolSummary?: string;
   commandLine: string;
   elapsedMs: number;
   backgrounded: boolean;
@@ -1335,6 +1336,7 @@ export class AgyBridge {
         out.push({
           sessionId: entry.mcpSessionId,
           taskId: record.taskId,
+          toolSummary: record.toolSummary ? redactSecrets(record.toolSummary) : "",
           commandLine: redactSecrets(record.commandLine),
           elapsedMs,
           backgrounded: record.backgrounded,

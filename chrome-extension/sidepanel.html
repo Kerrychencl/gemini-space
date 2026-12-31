@@ -266,6 +266,98 @@
       border-radius: 6px;
       word-break: break-all;
     }
+    .progress-wrap {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
+    .progress-track {
+      position: relative;
+      flex: 1;
+      height: 5px;
+      border-radius: 999px;
+      background: var(--surface-subtle);
+      overflow: hidden;
+    }
+    .progress-fill {
+      height: 100%;
+      border-radius: 999px;
+      background: var(--accent);
+      transition: width 220ms ease;
+    }
+    .progress-fill.indeterminate {
+      position: absolute;
+      width: 38%;
+      animation: ds-slide 1.4s ease-in-out infinite;
+    }
+    @keyframes ds-slide {
+      0% { left: -38%; }
+      50% { left: 45%; }
+      100% { left: 100%; }
+    }
+    @media (prefers-reduced-motion: reduce) {
+      .progress-fill.indeterminate { animation: none; left: 0; width: 100%; opacity: 0.45; }
+    }
+    .task-tail {
+      margin: 0;
+      padding: 6px 8px;
+      border-radius: 6px;
+      background: var(--surface-subtle);
+      color: var(--ink-muted);
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      font-size: 11px;
+      white-space: pre-wrap;
+      word-break: break-word;
+      max-height: 74px;
+      overflow: auto;
+    }
+    .task-details summary {
+      cursor: pointer;
+      font-size: var(--fs-xs);
+      color: var(--ink-muted);
+      user-select: none;
+    }
+    .code-box {
+      margin: 6px 0 0;
+      padding: 8px;
+      border-radius: 6px;
+      background: var(--surface-subtle);
+      color: var(--ink);
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      font-size: 11px;
+      white-space: pre-wrap;
+      word-break: break-word;
+      max-height: 160px;
+      overflow: auto;
+    }
+    .recent-row {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      padding: 5px 0;
+      border-top: 1px solid var(--border);
+      font-size: var(--fs-xs);
+    }
+    .recent-row:first-child { border-top: 0; padding-top: 0; }
+    .recent-row:last-child { padding-bottom: 0; }
+    .recent-dot {
+      width: 6px;
+      height: 6px;
+      border-radius: 50%;
+      flex-shrink: 0;
+      background: var(--ok);
+    }
+    .recent-dot.err { background: var(--danger); }
+    .recent-label { font-weight: 600; flex-shrink: 0; color: var(--ink); }
+    .recent-summary {
+      color: var(--ink-muted);
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+      flex: 1;
+      min-width: 0;
+    }
+    .recent-meta { color: var(--ink-muted); flex-shrink: 0; font-size: 11px; }
   </style>
 </head>
 <body>
