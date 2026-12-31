@@ -4,12 +4,15 @@
 
   const {
     POLL_INTERVAL_MS,
+    isSafeHttpUrl,
     apiCall,
     createDraftStore,
     renderGovernanceControls,
     renderChoicesSection,
     renderApprovalsSection,
     renderPlansSection,
+    renderRunningTasksSection,
+    renderRecentActivitySection,
     renderPreviewsSection,
   } = globalThis.DevSpaceSharedUI;
 
@@ -34,6 +37,17 @@
     planSteps: "ds-plan-steps",
     stepStatus: "ds-step-status",
     link: "ds-link",
+    progressWrap: "ds-progress-wrap",
+    progressTrack: "ds-progress-track",
+    progressFill: "ds-progress-fill",
+    taskTail: "ds-task-tail",
+    taskDetails: "ds-task-details",
+    codeBox: "ds-code-box",
+    recentRow: "ds-recent-row",
+    recentDot: "ds-recent-dot",
+    recentLabel: "ds-recent-label",
+    recentSummary: "ds-recent-summary",
+    recentMeta: "ds-recent-meta",
   };
 
   const host = document.createElement("div");
@@ -122,6 +136,11 @@
       border-radius: 999px;
       min-width: 20px;
       text-align: center;
+    }
+    .ds-badge.running {
+      background: var(--surface-subtle);
+      color: var(--accent);
+      border-color: var(--accent);
     }
     .ds-badge.hidden { display: none; }
     .ds-drawer {
@@ -340,6 +359,98 @@
       justify-content: space-between;
       gap: 8px;
     }
+    .ds-progress-wrap {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
+    .ds-progress-track {
+      position: relative;
+      flex: 1;
+      height: 5px;
+      border-radius: 999px;
+      background: var(--surface-subtle);
+      overflow: hidden;
+    }
+    .ds-progress-fill {
+      height: 100%;
+      border-radius: 999px;
+      background: var(--accent);
+      transition: width 220ms ease;
+    }
+    .ds-progress-fill.indeterminate {
+      position: absolute;
+      width: 38%;
+      animation: ds-slide 1.4s ease-in-out infinite;
+    }
+    @keyframes ds-slide {
+      0% { left: -38%; }
+      50% { left: 45%; }
+      100% { left: 100%; }
+    }
+    @media (prefers-reduced-motion: reduce) {
+      .ds-progress-fill.indeterminate { animation: none; left: 0; width: 100%; opacity: 0.45; }
+    }
+    .ds-task-tail {
+      margin: 0;
+      padding: 6px 8px;
+      border-radius: 6px;
+      background: var(--surface-subtle);
+      color: var(--ink-muted);
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      font-size: 11px;
+      white-space: pre-wrap;
+      word-break: break-word;
+      max-height: 74px;
+      overflow: auto;
+    }
+    .ds-task-details summary {
+      cursor: pointer;
+      font-size: var(--fs-xs);
+      color: var(--ink-muted);
+      user-select: none;
+    }
+    .ds-code-box {
+      margin: 6px 0 0;
+      padding: 8px;
+      border-radius: 6px;
+      background: var(--surface-subtle);
+      color: var(--ink);
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      font-size: 11px;
+      white-space: pre-wrap;
+      word-break: break-word;
+      max-height: 160px;
+      overflow: auto;
+    }
+    .ds-recent-row {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      padding: 5px 0;
+      border-top: 1px solid var(--border);
+      font-size: var(--fs-xs);
+    }
+    .ds-recent-row:first-child { border-top: 0; padding-top: 0; }
+    .ds-recent-row:last-child { padding-bottom: 0; }
+    .ds-recent-dot {
+      width: 6px;
+      height: 6px;
+      border-radius: 50%;
+      flex-shrink: 0;
+      background: var(--ok);
+    }
+    .ds-recent-dot.err { background: var(--danger); }
+    .ds-recent-label { font-weight: 600; flex-shrink: 0; color: var(--ink); }
+    .ds-recent-summary {
+      color: var(--ink-muted);
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+      flex: 1;
+      min-width: 0;
+    }
+    .ds-recent-meta { color: var(--ink-muted); flex-shrink: 0; font-size: 11px; }
   `;
   shadow.appendChild(style);
 
@@ -368,6 +479,7 @@
   pill.append(pillDot, pillWs, pillBadge, pillToggleText);
 
   let drawerOpen = false;
+  let cachedServerUrl = "http://127.0.0.1:7676";
   let lastState = null;
   let lastError = null;
   let actionError = null;
@@ -376,6 +488,37 @@
   let rafScheduled = false;
   const choiceDrafts = createDraftStore();
   const seenActionIds = new Set();
+  const openTaskDetails = new Set();
+
+  function updateCachedServerUrl(raw) {
+    if (typeof raw === "string") {
+      const cleaned = raw.trim().replace(/\/+$/, "");
+      if (isSafeHttpUrl(cleaned)) {
+        cachedServerUrl = cleaned;
+      }
+    }
+  }
+
+  async function loadServerUrl() {
+    try {
+      const cfg = await chrome.runtime.sendMessage({ type: "get_config" });
+      if (cfg && typeof cfg.serverUrl === "string") {
+        updateCachedServerUrl(cfg.serverUrl);
+      }
+    } catch {
+      // Fall back to default localhost URL.
+    }
+  }
+
+  if (chrome.storage && chrome.storage.onChanged) {
+    chrome.storage.onChanged.addListener((changes, area) => {
+      if (area === "local" && changes.serverUrl) {
+        updateCachedServerUrl(changes.serverUrl.newValue);
+      }
+    });
+  }
+
+  void loadServerUrl();
 
   function scheduleRender() {
     if (rafScheduled) return;
@@ -410,6 +553,25 @@
     toggleDrawer();
   });
 
+  document.addEventListener(
+    "pointerdown",
+    (ev) => {
+      if (!drawerOpen) return;
+      const path = typeof ev.composedPath === "function" ? ev.composedPath() : [];
+      if (path.includes(host)) return;
+      drawerOpen = false;
+      scheduleRender();
+    },
+    true,
+  );
+
+  document.addEventListener("keydown", (ev) => {
+    if (ev.key === "Escape" && drawerOpen) {
+      drawerOpen = false;
+      scheduleRender();
+    }
+  });
+
   chrome.runtime.onMessage.addListener((msg) => {
     if (msg && msg.type === "toggle_drawer") {
       toggleDrawer();
@@ -419,6 +581,7 @@
   function renderPill() {
     const pendingChoices = Array.isArray(lastState?.pendingChoices) ? lastState.pendingChoices.length : 0;
     const pendingApprovals = Array.isArray(lastState?.pendingApprovals) ? lastState.pendingApprovals.length : 0;
+    const runningCount = Array.isArray(lastState?.runningTasks) ? lastState.runningTasks.length : 0;
     const pendingTotal = pendingChoices + pendingApprovals;
 
     pillDot.className = "ds-dot";
@@ -435,9 +598,12 @@
     const wsName = lastState?.workspaceState?.activeWorkspace || "DevSpace";
     pillWs.textContent = wsName;
 
+    pillBadge.className = "ds-badge";
     if (pendingTotal > 0) {
       pillBadge.textContent = String(pendingTotal);
-      pillBadge.classList.remove("hidden");
+    } else if (runningCount > 0) {
+      pillBadge.textContent = `執行 ${runningCount}`;
+      pillBadge.classList.add("running");
     } else {
       pillBadge.classList.add("hidden");
     }
@@ -457,6 +623,7 @@
     const sharedOpts = {
       cls: DS_CLS,
       radioPrefix: "choice",
+      openTaskDetails,
       onSuccess: handleActionSuccess,
       onError: handleActionError,
     };
@@ -475,6 +642,18 @@
     titleText.textContent = "DevSpace 控制台";
     titleEl.append(statusDot, titleText);
 
+    const headerActions = document.createElement("div");
+    headerActions.className = "ds-controls";
+
+    const dashBtn = document.createElement("button");
+    dashBtn.type = "button";
+    dashBtn.className = "ds-btn";
+    dashBtn.textContent = "完整面板";
+    dashBtn.addEventListener("click", () => {
+      const dashBase = cachedServerUrl.replace(/\/web$/i, "");
+      window.open(`${dashBase}/web/`, "_blank", "noopener,noreferrer");
+    });
+
     const sideBtn = document.createElement("button");
     sideBtn.type = "button";
     sideBtn.className = "ds-btn";
@@ -483,7 +662,8 @@
       await chrome.runtime.sendMessage({ type: "open_sidepanel" });
     });
 
-    headerTop.append(titleEl, sideBtn);
+    headerActions.append(dashBtn, sideBtn);
+    headerTop.append(titleEl, headerActions);
     header.appendChild(headerTop);
     renderGovernanceControls(header, lastState, sharedOpts);
     drawer.appendChild(header);
@@ -518,18 +698,22 @@
 
     const pendingChoices = Array.isArray(lastState.pendingChoices) ? lastState.pendingChoices : [];
     const pendingApprovals = Array.isArray(lastState.pendingApprovals) ? lastState.pendingApprovals : [];
+    const runningTasks = Array.isArray(lastState.runningTasks) ? lastState.runningTasks : [];
     const plans = Array.isArray(lastState.plans) ? lastState.plans : [];
+    const recentCalls = Array.isArray(lastState.recentCalls) ? lastState.recentCalls : [];
     const previews = Array.isArray(lastState.previews) ? lastState.previews : [];
 
     if (
       pendingChoices.length === 0 &&
       pendingApprovals.length === 0 &&
+      runningTasks.length === 0 &&
       plans.length === 0 &&
+      recentCalls.length === 0 &&
       previews.length === 0
     ) {
       const quiet = document.createElement("div");
       quiet.className = "ds-quiet-empty";
-      quiet.textContent = "目前無待處理項目。";
+      quiet.textContent = "目前無待處理項目或近期活動。";
       body.appendChild(quiet);
       return;
     }
@@ -537,7 +721,9 @@
     const sections = [
       renderChoicesSection(pendingChoices, choiceDrafts, sharedOpts),
       renderApprovalsSection(pendingApprovals, sharedOpts),
+      renderRunningTasksSection(runningTasks, sharedOpts),
       renderPlansSection(plans, sharedOpts),
+      renderRecentActivitySection(recentCalls, sharedOpts),
       renderPreviewsSection(previews, sharedOpts),
     ];
     for (const sec of sections) {

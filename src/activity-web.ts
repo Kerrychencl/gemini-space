@@ -192,10 +192,209 @@ export function createActivityWebRouter(options: ActivityWebOptions): ActivityWe
     }));
   };
 
+  const TOOL_LABELS: Record<string, string> = {
+    read_file: "讀取檔案",
+    edit_file: "修改檔案",
+    multi_edit: "批次修改檔案",
+    apply_edits: "多檔原子修改",
+    write_file: "寫入檔案",
+    batch_search: "搜尋程式碼",
+    run_command: "執行指令",
+    run_checks: "並行檢查",
+    run_diagnostics: "執行診斷",
+    manage_task: "管理背景任務",
+    manage_plan: "更新計畫",
+    preview_web: "預覽網頁",
+    execute: "批次腳本",
+    poll_execution: "查詢批次腳本",
+    cancel_execution: "取消批次腳本",
+    explore_workspace: "探索工作區",
+    read_slices: "讀取符號片段",
+    quick_outline: "檢視大綱",
+    local_memory: "專案記憶",
+    ask_user_choice: "互動選擇卡",
+    hub_search: "搜尋外部工具",
+    hub_call: "呼叫外部工具",
+    pause_writes: "寫入開關",
+    security_profile: "權限檔位",
+    workspace_lock: "工作區鎖定",
+    ask_user_choice_answer: "回覆選擇卡",
+    mcp_hub_toggle: "MCP Hub 開關",
+    tool_policy: "工具策略",
+    oauth_family_revoked: "憑證異常吊銷",
+    oauth_revoke_all: "全部工作階段吊銷",
+  };
+
+  const compactPathTail = (raw: string): string => {
+    const normalized = raw.replace(/\\/g, "/").replace(/\/+$/, "");
+    const parts = normalized.split("/").filter(Boolean);
+    if (parts.length <= 2) return normalized;
+    return parts.slice(-2).join("/");
+  };
+
+  const TRUNCATED_SUMMARY_KEYS = [
+    "toolSummary",
+    "Path",
+    "CommandLine",
+    "Goal",
+    "Url",
+    "Title",
+    "Topic",
+    "path",
+  ] as const;
+
+  const extractTruncatedField = (rawJson: string): string => {
+    for (const key of TRUNCATED_SUMMARY_KEYS) {
+      const m = new RegExp(`"${key}"\\s*:\\s*"((?:\\\\.|[^"\\\\])*)"`).exec(rawJson);
+      if (m && m[1]) {
+        const unescaped = m[1]
+          .replace(/\\"/g, '"')
+          .replace(/\\\\/g, "\\")
+          .replace(/\\n/g, " ")
+          .replace(/\\r/g, "")
+          .replace(/\\t/g, " ")
+          .trim();
+        if (unescaped) {
+          return key === "Path" || key === "path" ? compactPathTail(unescaped) : unescaped;
+        }
+      }
+    }
+    return "";
+  };
+
+  const firstString = (...values: unknown[]): string => {
+    for (const v of values) {
+      if (typeof v === "string" && v.trim()) return v.trim();
+    }
+    return "";
+  };
+
+  const summarizeRecentCall = (call: Omit<ReturnType<ActivityStore["listCalls"]>[number], "outputPreview">) => {
+    const label = TOOL_LABELS[call.tool] ?? call.tool;
+    let summary = "";
+    try {
+      const args = JSON.parse(call.argsJson) as Record<string, unknown>;
+      const toolSummary = firstString(args.toolSummary);
+      const pathVal = firstString(args.Path);
+      const cmdVal = firstString(args.CommandLine);
+      const goalVal = firstString(args.Goal, args.goal);
+      const urlVal = firstString(args.Url, args.url);
+      const titleVal = firstString(args.Title);
+      const topicVal = firstString(args.Topic, args.topic);
+
+      if (toolSummary) {
+        summary = toolSummary;
+      } else if (pathVal) {
+        summary = compactPathTail(pathVal);
+      } else if (cmdVal) {
+        summary = cmdVal.split(/\r?\n/)[0] ?? "";
+      } else if (goalVal) {
+        summary = goalVal;
+      } else if (urlVal) {
+        summary = urlVal;
+      } else if (titleVal) {
+        summary = titleVal;
+      } else if (topicVal) {
+        summary = topicVal;
+      } else if (Array.isArray(args.queries) && args.queries.length > 0) {
+        const first = args.queries[0] as { pattern?: unknown } | undefined;
+        const pat = firstString(first?.pattern);
+        summary = args.queries.length > 1
+          ? `${pat || "查詢"} 等 ${args.queries.length} 項`
+          : pat;
+      } else if (Array.isArray(args.edits) && args.edits.length > 0) {
+        const first = args.edits[0] as { path?: unknown } | undefined;
+        const firstPath = firstString(first?.path) ? compactPathTail(firstString(first?.path)) : "";
+        summary = args.edits.length > 1
+          ? `${firstPath || "檔案"} 等 ${args.edits.length} 檔`
+          : firstPath || `${args.edits.length} 筆修改`;
+      } else if (Array.isArray(args.Edits) && args.Edits.length > 0) {
+        summary = `${args.Edits.length} 筆修改`;
+      } else if (
+        (Array.isArray(args.paths) && args.paths.length > 0) ||
+        (Array.isArray(args.Paths) && args.Paths.length > 0)
+      ) {
+        const list = (Array.isArray(args.paths) ? args.paths : args.Paths) as unknown[];
+        const firstPath = firstString(list[0]) ? compactPathTail(firstString(list[0])) : "";
+        summary = list.length > 1
+          ? `${firstPath || "檔案"} 等 ${list.length} 檔`
+          : firstPath || `${list.length} 個路徑`;
+      } else if (Array.isArray(args.commands) && args.commands.length > 0) {
+        const first = args.commands[0] as string | { name?: unknown; command?: unknown } | undefined;
+        const firstCmd = typeof first === "string"
+          ? first.trim()
+          : firstString(first?.name, first?.command);
+        summary = args.commands.length > 1
+          ? `${firstCmd || "檢查"} 等 ${args.commands.length} 項`
+          : firstCmd;
+      } else if (Array.isArray(args.symbols) && args.symbols.length > 0) {
+        const firstSym = firstString(args.symbols[0]);
+        summary = args.symbols.length > 1 ? `${firstSym || "符號"} 等 ${args.symbols.length} 項` : firstSym;
+      } else if (Array.isArray(args.lineRanges) && args.lineRanges.length > 0) {
+        const firstRange = firstString(args.lineRanges[0]);
+        summary = args.lineRanges.length > 1 ? `${firstRange || "區段"} 等 ${args.lineRanges.length} 項` : firstRange;
+      } else if (Array.isArray(args.slices) && args.slices.length > 0) {
+        const first = args.slices[0] as { path?: unknown } | undefined;
+        const firstPath = firstString(first?.path) ? compactPathTail(firstString(first?.path)) : "";
+        summary = args.slices.length > 1 ? `${firstPath || "檔案"} 等 ${args.slices.length} 檔` : firstPath;
+      } else if (Array.isArray(args.outlines) && args.outlines.length > 0) {
+        const firstPath = firstString(args.outlines[0]) ? compactPathTail(firstString(args.outlines[0])) : "";
+        summary = args.outlines.length > 1 ? `${firstPath || "檔案"} 等 ${args.outlines.length} 檔` : firstPath;
+      } else if (firstString(args.Pattern)) {
+        const mode = firstString(args.Mode);
+        const pat = firstString(args.Pattern);
+        summary = mode ? `${mode}: ${pat}` : pat;
+      } else if (firstString(args.Mode)) {
+        summary = firstString(args.Mode);
+      } else if (firstString(args.profile)) {
+        summary = firstString(args.profile);
+      } else if (firstString(args.workspace)) {
+        const ws = firstString(args.workspace);
+        summary = args.locked === true ? `${ws}（已鎖定）` : ws;
+      } else if (typeof args.paused === "boolean") {
+        summary = args.paused ? "已暫停寫入" : "已恢復寫入";
+      } else if (firstString(args.tool) && firstString(args.policy)) {
+        summary = `${firstString(args.tool)} -> ${firstString(args.policy)}`;
+      } else if (firstString(args.id) && typeof args.enabled === "boolean") {
+        summary = `${firstString(args.id)}（${args.enabled ? "啟用" : "停用"}）`;
+      } else if (firstString(args.Action)) {
+        summary = firstString(args.Action);
+      }
+    } catch {
+      summary = extractTruncatedField(call.argsJson);
+    }
+    const cleanSummary = redactSecrets(summary).replace(/\s+/g, " ").trim().slice(0, 90);
+    return {
+      id: call.id,
+      createdAt: call.createdAt,
+      tool: call.tool,
+      label,
+      summary: cleanSummary,
+      durationMs: call.durationMs,
+      isError: call.isError,
+    };
+  };
+
+  let cachedRecentKey = "";
+  let cachedRecentCalls: Array<ReturnType<typeof summarizeRecentCall>> = [];
+
+  const getCachedRecentCalls = () => {
+    const rows = typeof activity.listRecentCallMeta === "function"
+      ? activity.listRecentCallMeta(8)
+      : activity.listCalls({ limit: 8 });
+    const key = rows.map((r) => `${r.id}:${r.createdAt}`).join("|");
+    if (key !== cachedRecentKey) {
+      cachedRecentKey = key;
+      cachedRecentCalls = rows.map(summarizeRecentCall);
+    }
+    return cachedRecentCalls;
+  };
+
   const buildUnifiedStateObject = () => {
     const running = (listRunningTasks ? listRunningTasks() : []).map((t) => ({
       sessionId: t.sessionId,
       taskId: t.taskId,
+      toolSummary: redactSecrets(t.toolSummary ?? ""),
       commandLine: redactSecrets(t.commandLine),
       elapsedMs: t.elapsedMs,
       backgrounded: t.backgrounded,
@@ -209,6 +408,7 @@ export function createActivityWebRouter(options: ActivityWebOptions): ActivityWe
         summary: redactSecrets(a.summary),
         expiresAt: a.expiresAt,
       }));
+    const recentCalls = getCachedRecentCalls();
     return {
       ok: true,
       activeSessions: activeMcpSessions(),
@@ -222,6 +422,7 @@ export function createActivityWebRouter(options: ActivityWebOptions): ActivityWe
       pendingChoices: choiceStore ? choiceStore.listPending() : [],
       plans: planStore ? planStore.listActive() : [],
       previews: buildPreviewList(),
+      recentCalls,
     };
   };
 
