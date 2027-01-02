@@ -243,21 +243,74 @@ export function createActivityWebRouter(options: ActivityWebOptions): ActivityWe
     "path",
   ] as const;
 
-  const extractTruncatedField = (rawJson: string): string => {
-    for (const key of TRUNCATED_SUMMARY_KEYS) {
-      const m = new RegExp(`"${key}"\\s*:\\s*"((?:\\\\.|[^"\\\\])*)"`).exec(rawJson);
-      if (m && m[1]) {
-        const unescaped = m[1]
-          .replace(/\\"/g, '"')
-          .replace(/\\\\/g, "\\")
-          .replace(/\\n/g, " ")
-          .replace(/\\r/g, "")
-          .replace(/\\t/g, " ")
-          .trim();
-        if (unescaped) {
-          return key === "Path" || key === "path" ? compactPathTail(unescaped) : unescaped;
+  const EXECUTE_EXTRA_LABELS: Record<string, string> = {
+    glob: "搜尋檔名",
+    grep: "搜尋內容",
+    tree: "檢視目錄",
+  };
+
+  const summarizeExecuteCode = (code: string): string => {
+    const matches = [...code.matchAll(/\btools\.([a-zA-Z0-9_]+)\b/g)];
+    if (matches.length > 0) {
+      const seen = new Set<string>();
+      const labels: string[] = [];
+      for (const m of matches) {
+        const name = m[1] ?? "";
+        if (!name) continue;
+        const mapped = TOOL_LABELS[name] ?? EXECUTE_EXTRA_LABELS[name] ?? name;
+        if (!seen.has(mapped)) {
+          seen.add(mapped);
+          labels.push(mapped);
         }
       }
+      if (labels.length > 0) {
+        const top = labels.slice(0, 3).join("、");
+        return matches.length > 1 ? `批次：${top}（共 ${matches.length} 步）` : `批次：${top}`;
+      }
+    }
+    for (const line of code.split(/\r?\n/)) {
+      const cm = /^\s*\/\/\s*(.+)$/.exec(line);
+      if (cm && cm[1]) {
+        const text = cm[1].trim();
+        if (text && !/^[-=*#_~]+$/.test(text)) {
+          return text;
+        }
+      }
+    }
+    return "執行自訂批次腳本";
+  };
+
+  const unescapeJsonString = (raw: string, multiline: boolean): string =>
+    raw.replace(/\\(["\\/bfnrt])/g, (_m, ch: string) => {
+      switch (ch) {
+        case '"': return '"';
+        case "\\": return "\\";
+        case "/": return "/";
+        case "b": return "\b";
+        case "f": return "\f";
+        case "n": return multiline ? "\n" : " ";
+        case "r": return "";
+        case "t": return multiline ? "\t" : " ";
+        default: return ch;
+      }
+    });
+
+  const extractTruncatedKey = (rawJson: string, key: string, multiline: boolean): string => {
+    const m = new RegExp(`"${key}"\\s*:\\s*"((?:\\\\.|[^"\\\\])*)"?`).exec(rawJson);
+    if (!m || !m[1]) return "";
+    return unescapeJsonString(m[1], multiline).trim();
+  };
+
+  const extractTruncatedField = (rawJson: string, tool?: string): string => {
+    for (const key of TRUNCATED_SUMMARY_KEYS) {
+      const unescaped = extractTruncatedKey(rawJson, key, false);
+      if (unescaped) {
+        return key === "Path" || key === "path" ? compactPathTail(unescaped) : unescaped;
+      }
+    }
+    if (tool === "execute") {
+      const code = extractTruncatedKey(rawJson, "code", true);
+      return code ? summarizeExecuteCode(code) : "執行自訂批次腳本";
     }
     return "";
   };
@@ -269,9 +322,15 @@ export function createActivityWebRouter(options: ActivityWebOptions): ActivityWe
     return "";
   };
 
-  const summarizeRecentCall = (call: Omit<ReturnType<ActivityStore["listCalls"]>[number], "outputPreview">) => {
+  const summarizeRecentCall = (
+    call: Omit<ReturnType<ActivityStore["listCalls"]>[number], "outputPreview"> & {
+      outputSnippet?: string;
+      outputPreview?: string;
+    },
+  ) => {
     const label = TOOL_LABELS[call.tool] ?? call.tool;
     let summary = "";
+    let detail = "";
     try {
       const args = JSON.parse(call.argsJson) as Record<string, unknown>;
       const toolSummary = firstString(args.toolSummary);
@@ -281,9 +340,12 @@ export function createActivityWebRouter(options: ActivityWebOptions): ActivityWe
       const urlVal = firstString(args.Url, args.url);
       const titleVal = firstString(args.Title);
       const topicVal = firstString(args.Topic, args.topic);
+      const codeVal = firstString(args.code);
 
       if (toolSummary) {
         summary = toolSummary;
+      } else if (call.tool === "execute") {
+        summary = codeVal ? summarizeExecuteCode(codeVal) : "執行自訂批次腳本";
       } else if (pathVal) {
         summary = compactPathTail(pathVal);
       } else if (cmdVal) {
@@ -357,14 +419,125 @@ export function createActivityWebRouter(options: ActivityWebOptions): ActivityWe
         summary = `${firstString(args.tool)} -> ${firstString(args.policy)}`;
       } else if (firstString(args.id) && typeof args.enabled === "boolean") {
         summary = `${firstString(args.id)}（${args.enabled ? "啟用" : "停用"}）`;
+      } else if (firstString(args.execution_id)) {
+        summary = firstString(args.execution_id).slice(0, 12);
+      } else if (firstString(args.server) && firstString(args.tool)) {
+        summary = `${firstString(args.server)} / ${firstString(args.tool)}`;
+      } else if (firstString(args.query)) {
+        summary = firstString(args.query);
+      } else if (firstString(args.server)) {
+        summary = firstString(args.server);
       } else if (firstString(args.Action)) {
         summary = firstString(args.Action);
       }
+
+      if (call.tool === "run_command" && cmdVal) {
+        detail = cmdVal;
+      } else if (
+        call.tool === "read_file" ||
+        call.tool === "write_file" ||
+        call.tool === "edit_file" ||
+        call.tool === "multi_edit"
+      ) {
+        if (Array.isArray(args.Edits) && args.Edits.length > 0) {
+          detail = pathVal ? `${pathVal}（共 ${args.Edits.length} 筆修改）` : `共 ${args.Edits.length} 筆修改`;
+        } else if (pathVal) {
+          detail = pathVal;
+        }
+      } else if (call.tool === "apply_edits" && Array.isArray(args.edits) && args.edits.length > 0) {
+        const editPaths = args.edits
+          .map((e) => firstString((e as { path?: unknown } | undefined)?.path))
+          .filter(Boolean);
+        if (editPaths.length > 0) {
+          const shown = editPaths.slice(0, 6);
+          detail = editPaths.length > 6
+            ? `${shown.join("\n")}\n...等 ${editPaths.length} 檔`
+            : shown.join("\n");
+        }
+      } else if (call.tool === "batch_search" && Array.isArray(args.queries) && args.queries.length > 0) {
+        const queryLines = args.queries
+          .map((q) => {
+            const qObj = q as { type?: unknown; pattern?: unknown } | undefined;
+            const qType = firstString(qObj?.type) || "text";
+            const qPat = firstString(qObj?.pattern);
+            return qPat ? `${qType}: ${qPat}` : qType;
+          })
+          .filter(Boolean);
+        if (queryLines.length > 0) {
+          const shown = queryLines.slice(0, 6);
+          detail = queryLines.length > 6
+            ? `${shown.join("\n")}\n...等 ${queryLines.length} 項`
+            : shown.join("\n");
+        }
+      } else if (call.tool === "run_checks" && Array.isArray(args.commands) && args.commands.length > 0) {
+        const cmdLines = args.commands
+          .map((c) => {
+            if (typeof c === "string") return c.trim();
+            const cObj = c as { name?: unknown; command?: unknown } | undefined;
+            const cName = firstString(cObj?.name);
+            const cCmd = firstString(cObj?.command);
+            if (cName && cCmd && cName !== cCmd) return `${cName}: ${cCmd}`;
+            return cCmd || cName;
+          })
+          .filter(Boolean);
+        if (cmdLines.length > 0) {
+          const shown = cmdLines.slice(0, 6);
+          detail = cmdLines.length > 6
+            ? `${shown.join("\n")}\n...等 ${cmdLines.length} 項`
+            : shown.join("\n");
+        }
+      } else if (call.tool === "execute" && codeVal) {
+        detail = codeVal;
+      } else if (call.tool === "manage_plan") {
+        const rawSteps = Array.isArray(args.Steps) ? args.Steps : Array.isArray(args.steps) ? args.steps : [];
+        if (rawSteps.length > 0) {
+          const stepLines = rawSteps
+            .map((s) => {
+              if (typeof s === "string") return `- ${s.trim()}`;
+              const sObj = s as { title?: unknown; Title?: unknown; status?: unknown; Status?: unknown } | undefined;
+              const st = firstString(sObj?.status, sObj?.Status);
+              const ti = firstString(sObj?.title, sObj?.Title);
+              return st && ti ? `- [${st}] ${ti}` : ti ? `- ${ti}` : "";
+            })
+            .filter(Boolean);
+          if (stepLines.length > 0) {
+            detail = goalVal ? `${goalVal}\n${stepLines.join("\n")}` : stepLines.join("\n");
+          }
+        }
+      }
     } catch {
-      summary = extractTruncatedField(call.argsJson);
+      summary = extractTruncatedField(call.argsJson, call.tool);
+      if (call.tool === "execute") {
+        detail = extractTruncatedKey(call.argsJson, "code", true);
+      } else if (call.tool === "run_command") {
+        detail = extractTruncatedKey(call.argsJson, "CommandLine", true);
+      } else if (
+        call.tool === "read_file" ||
+        call.tool === "write_file" ||
+        call.tool === "edit_file" ||
+        call.tool === "multi_edit"
+      ) {
+        detail = extractTruncatedKey(call.argsJson, "Path", false);
+      }
     }
-    const cleanSummary = redactSecrets(summary).replace(/\s+/g, " ").trim().slice(0, 90);
-    return {
+    const fallbackSummary = call.tool === "execute" ? "執行自訂批次腳本" : "";
+    const cleanSummary = redactSecrets(summary).replace(/\s+/g, " ").trim().slice(0, 160) || fallbackSummary;
+    const cleanDetail = detail ? redactSecrets(detail).trim().slice(0, 600).trim() : "";
+    const rawOutput = firstString(call.outputSnippet, call.outputPreview);
+    const cleanOutput = rawOutput
+      ? redactSecrets(rawOutput).replace(/\r\n/g, "\n").replace(/\n{3,}/g, "\n\n").trim().slice(0, 320).trim()
+      : "";
+    const item: {
+      id: number;
+      createdAt: string;
+      tool: string;
+      label: string;
+      summary: string;
+      detail?: string;
+      outputSnippet?: string;
+      durationMs: number;
+      isError: boolean;
+    } = {
       id: call.id,
       createdAt: call.createdAt,
       tool: call.tool,
@@ -373,6 +546,13 @@ export function createActivityWebRouter(options: ActivityWebOptions): ActivityWe
       durationMs: call.durationMs,
       isError: call.isError,
     };
+    if (cleanDetail && cleanDetail !== cleanSummary) {
+      item.detail = cleanDetail;
+    }
+    if (cleanOutput && cleanOutput !== cleanSummary) {
+      item.outputSnippet = cleanOutput;
+    }
+    return item;
   };
 
   let cachedRecentKey = "";

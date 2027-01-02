@@ -97,6 +97,11 @@ export function codeModeToolDefinitions(holdMs: number, options?: CodeModeOption
             type: "string",
             description: "Async JavaScript body to run (top-level await and return are supported).",
           },
+          toolSummary: {
+            type: "string",
+            description:
+              "選填。簡短的繁體中文白話摘要（約 4–16 字），說明此批次腳本要做什麼，顯示在控制台最近動態（例如「批次讀取並比對設定檔」）。",
+          },
           dryRun: {
             type: "boolean",
             description: "Optional. When true, automatically rolls back any write_file/edit_file/multi_edit changes and enforces dryRun on apply_edits during the script (does not roll back run_command side effects).",

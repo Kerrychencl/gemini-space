@@ -43,11 +43,20 @@
     taskTail: "ds-task-tail",
     taskDetails: "ds-task-details",
     codeBox: "ds-code-box",
-    recentRow: "ds-recent-row",
+    recentStats: "ds-recent-stats",
+    recentStatErr: "ds-recent-stat-err",
+    recentList: "ds-recent-list",
+    recentItem: "ds-recent-item",
+    recentTrigger: "ds-recent-trigger",
+    recentTop: "ds-recent-top",
     recentDot: "ds-recent-dot",
     recentLabel: "ds-recent-label",
     recentSummary: "ds-recent-summary",
     recentMeta: "ds-recent-meta",
+    recentChevron: "ds-recent-chevron",
+    recentDetail: "ds-recent-detail",
+    recentSubLabel: "ds-recent-sub-label",
+    recentCode: "ds-recent-code",
   };
 
   const host = document.createElement("div");
@@ -390,6 +399,7 @@
     }
     @media (prefers-reduced-motion: reduce) {
       .ds-progress-fill.indeterminate { animation: none; left: 0; width: 100%; opacity: 0.45; }
+      .ds-recent-chevron { transition: none; }
     }
     .ds-task-tail {
       margin: 0;
@@ -423,34 +433,146 @@
       max-height: 160px;
       overflow: auto;
     }
-    .ds-recent-row {
+    .ds-recent-stats {
+      font-size: var(--fs-xs);
+      color: var(--ink-muted);
+      font-variant-numeric: tabular-nums;
+      padding: 6px 10px;
+      border-radius: 6px;
+      background: var(--surface-subtle);
+      line-height: 1.4;
+    }
+    .ds-recent-stat-err {
+      color: var(--danger);
+      font-weight: 600;
+    }
+    .ds-recent-list {
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+    }
+    .ds-recent-item {
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      background: var(--surface);
+      transition: border-color 120ms ease, background-color 120ms ease;
+    }
+    .ds-recent-item.is-err {
+      background: var(--danger-bg);
+      background: color-mix(in srgb, var(--danger-bg) 55%, var(--surface));
+      border-color: var(--danger);
+      border-color: color-mix(in srgb, var(--danger) 40%, var(--border));
+    }
+    details.ds-recent-item:hover {
+      border-color: var(--border-strong);
+    }
+    details.ds-recent-item.is-err:hover {
+      border-color: var(--danger);
+    }
+    .ds-recent-trigger {
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+      padding: 8px 10px;
+    }
+    details.ds-recent-item > summary.ds-recent-trigger {
+      list-style: none;
+      cursor: pointer;
+      user-select: none;
+    }
+    details.ds-recent-item > summary.ds-recent-trigger::-webkit-details-marker {
+      display: none;
+    }
+    details.ds-recent-item > summary.ds-recent-trigger:focus-visible {
+      outline: 2px solid var(--accent);
+      outline-offset: -2px;
+      border-radius: 8px;
+    }
+    .ds-recent-top {
       display: flex;
       align-items: center;
       gap: 6px;
-      padding: 5px 0;
-      border-top: 1px solid var(--border);
-      font-size: var(--fs-xs);
+      min-width: 0;
     }
-    .ds-recent-row:first-child { border-top: 0; padding-top: 0; }
-    .ds-recent-row:last-child { padding-bottom: 0; }
     .ds-recent-dot {
-      width: 6px;
-      height: 6px;
+      width: 7px;
+      height: 7px;
       border-radius: 50%;
       flex-shrink: 0;
       background: var(--ok);
     }
     .ds-recent-dot.err { background: var(--danger); }
-    .ds-recent-label { font-weight: 600; flex-shrink: 0; color: var(--ink); }
-    .ds-recent-summary {
-      color: var(--ink-muted);
-      overflow: hidden;
-      text-overflow: ellipsis;
-      white-space: nowrap;
-      flex: 1;
-      min-width: 0;
+    .ds-recent-label {
+      font-weight: 600;
+      font-size: var(--fs-sm);
+      flex-shrink: 0;
+      color: var(--ink);
     }
-    .ds-recent-meta { color: var(--ink-muted); flex-shrink: 0; font-size: 11px; }
+    .ds-recent-meta {
+      margin-left: auto;
+      color: var(--ink-muted);
+      flex-shrink: 0;
+      font-size: 11px;
+      font-variant-numeric: tabular-nums;
+      white-space: nowrap;
+    }
+    .ds-recent-chevron {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      width: 14px;
+      height: 14px;
+      font-size: 11px;
+      line-height: 1;
+      color: var(--ink-muted);
+      flex-shrink: 0;
+      transition: transform 140ms ease, color 120ms ease;
+    }
+    details.ds-recent-item[open] > summary .ds-recent-chevron {
+      transform: rotate(90deg);
+      color: var(--ink);
+    }
+    .ds-recent-summary {
+      display: -webkit-box;
+      -webkit-line-clamp: 3;
+      -webkit-box-orient: vertical;
+      overflow: hidden;
+      word-break: break-word;
+      color: var(--ink-muted);
+      font-size: var(--fs-xs);
+      line-height: 1.45;
+    }
+    details.ds-recent-item[open] > summary .ds-recent-summary {
+      display: block;
+      -webkit-line-clamp: unset;
+      overflow: visible;
+      color: var(--ink);
+    }
+    .ds-recent-detail {
+      padding: 8px 10px 10px;
+      border-top: 1px solid var(--border);
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+    }
+    .ds-recent-item.is-err .ds-recent-detail {
+      border-top-color: color-mix(in srgb, var(--danger) 28%, var(--border));
+    }
+    .ds-recent-sub-label {
+      font-size: 11px;
+      font-weight: 600;
+      color: var(--ink-muted);
+    }
+    .ds-recent-detail .ds-code-box.ds-recent-code {
+      margin: 0;
+    }
+    .ds-recent-code.is-err {
+      background: var(--danger-bg);
+      border: 1px solid var(--danger);
+      border-color: color-mix(in srgb, var(--danger) 40%, var(--border));
+      border-left: 3px solid var(--danger);
+      color: var(--danger);
+    }
   `;
   shadow.appendChild(style);
 
@@ -489,6 +611,7 @@
   const choiceDrafts = createDraftStore();
   const seenActionIds = new Set();
   const openTaskDetails = new Set();
+  const openRecentDetails = new Set();
 
   function updateCachedServerUrl(raw) {
     if (typeof raw === "string") {
@@ -624,6 +747,7 @@
       cls: DS_CLS,
       radioPrefix: "choice",
       openTaskDetails,
+      openRecentDetails,
       onSuccess: handleActionSuccess,
       onError: handleActionError,
     };
@@ -711,6 +835,8 @@
       recentCalls.length === 0 &&
       previews.length === 0
     ) {
+      openTaskDetails.clear();
+      openRecentDetails.clear();
       const quiet = document.createElement("div");
       quiet.className = "ds-quiet-empty";
       quiet.textContent = "目前無待處理項目或近期活動。";

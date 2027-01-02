@@ -578,41 +578,163 @@
   }
 
   function renderRecentActivitySection(recentCalls, opts = {}) {
-    if (!Array.isArray(recentCalls) || recentCalls.length === 0) return null;
+    const openRecentDetails = opts.openRecentDetails instanceof Set ? opts.openRecentDetails : null;
+    if (!Array.isArray(recentCalls) || recentCalls.length === 0) {
+      if (openRecentDetails) openRecentDetails.clear();
+      return null;
+    }
     const cls = opts.cls || {};
     const section = createSectionEl(cls, `最近動態 (${recentCalls.length})`);
 
     const card = document.createElement("div");
     card.className = cls.card || "card";
 
+    // Lightweight stats strip computed from recentCalls
+    const total = recentCalls.length;
+    let errors = 0;
+    let durationSum = 0;
+    let durationCount = 0;
     for (const c of recentCalls) {
-      const row = document.createElement("div");
-      row.className = cls.recentRow || "recent-row";
+      if (c && c.isError) errors += 1;
+      const ms = Number(c && c.durationMs);
+      if (Number.isFinite(ms) && ms >= 0) {
+        durationSum += ms;
+        durationCount += 1;
+      }
+    }
+    const ok = total - errors;
+    const avgMs = durationCount > 0 ? durationSum / durationCount : 0;
+
+    const statsBar = document.createElement("div");
+    statsBar.className = cls.recentStats || "recent-stats";
+    statsBar.append(document.createTextNode(`近 ${total} 次 · 成功 ${ok} · `));
+    const errStat = document.createElement("span");
+    if (errors > 0) errStat.className = cls.recentStatErr || "recent-stat-err";
+    errStat.textContent = `失敗 ${errors}`;
+    statsBar.append(
+      errStat,
+      document.createTextNode(` · 均 ${formatDuration(avgMs) || "0ms"}`),
+    );
+    card.appendChild(statsBar);
+
+    const listEl = document.createElement("div");
+    listEl.className = cls.recentList || "recent-list";
+
+    const activeIds = new Set();
+    const itemBaseCls = cls.recentItem || "recent-item";
+    const triggerCls = cls.recentTrigger || "recent-trigger";
+    const topCls = cls.recentTop || "recent-top";
+    const dotBaseCls = cls.recentDot || "recent-dot";
+    const labelCls = cls.recentLabel || "recent-label";
+    const metaCls = cls.recentMeta || "recent-meta";
+    const chevronCls = cls.recentChevron || "recent-chevron";
+    const summaryCls = cls.recentSummary || "recent-summary";
+    const detailCls = cls.recentDetail || "recent-detail";
+    const subLabelCls = cls.recentSubLabel || "recent-sub-label";
+    const codeCls = [cls.codeBox || "code-box", cls.recentCode || "recent-code"]
+      .filter(Boolean)
+      .join(" ");
+
+    for (const c of recentCalls) {
+      const itemKey = String(c.id);
+      const isErr = Boolean(c.isError);
+      const hasDetailText = typeof c.detail === "string" && c.detail.trim().length > 0;
+      const hasOutputSnippet =
+        typeof c.outputSnippet === "string" && c.outputSnippet.trim().length > 0;
+      const expandable = hasDetailText || hasOutputSnippet;
+      if (expandable) activeIds.add(itemKey);
+
+      const container = document.createElement(expandable ? "details" : "div");
+      container.className = isErr ? `${itemBaseCls} is-err` : itemBaseCls;
+
+      if (expandable && openRecentDetails) {
+        if (openRecentDetails.has(itemKey)) container.open = true;
+        container.addEventListener("toggle", () => {
+          if (container.open) openRecentDetails.add(itemKey);
+          else openRecentDetails.delete(itemKey);
+        });
+      }
+
+      const trigger = document.createElement(expandable ? "summary" : "div");
+      trigger.className = triggerCls;
+
+      const topRow = document.createElement("span");
+      topRow.className = topCls;
 
       const dot = document.createElement("span");
-      dot.className = c.isError
-        ? `${cls.recentDot || "recent-dot"} err`
-        : cls.recentDot || "recent-dot";
+      dot.className = isErr ? `${dotBaseCls} err` : dotBaseCls;
 
+      const labelText = c.label || c.tool || "工具";
       const label = document.createElement("span");
-      label.className = cls.recentLabel || "recent-label";
-      label.textContent = c.label || c.tool || "工具";
-
-      const summary = document.createElement("span");
-      summary.className = cls.recentSummary || "recent-summary";
-      summary.textContent = c.summary || "";
-      if (c.summary) summary.title = c.summary;
+      label.className = labelCls;
+      label.textContent = labelText;
 
       const meta = document.createElement("span");
-      meta.className = cls.recentMeta || "recent-meta";
+      meta.className = metaCls;
       meta.textContent = [formatDuration(c.durationMs), formatRelativeTime(c.createdAt)]
         .filter(Boolean)
         .join(" · ");
 
-      row.append(dot, label, summary, meta);
-      card.appendChild(row);
+      topRow.append(dot, label, meta);
+
+      if (expandable) {
+        const chevron = document.createElement("span");
+        chevron.className = chevronCls;
+        chevron.setAttribute("aria-hidden", "true");
+        chevron.textContent = "▸";
+        topRow.appendChild(chevron);
+      }
+
+      trigger.appendChild(topRow);
+
+      const summaryText = typeof c.summary === "string" ? c.summary.trim() : "";
+      if (summaryText.length > 0 && summaryText !== labelText) {
+        const summary = document.createElement("span");
+        summary.className = summaryCls;
+        summary.textContent = summaryText;
+        summary.title = summaryText;
+        trigger.appendChild(summary);
+      }
+
+      container.appendChild(trigger);
+
+      if (expandable) {
+        const detailBox = document.createElement("div");
+        detailBox.className = detailCls;
+
+        if (hasDetailText) {
+          const detailLabel = document.createElement("div");
+          detailLabel.className = subLabelCls;
+          detailLabel.textContent = "執行內容";
+          const detailPre = document.createElement("pre");
+          detailPre.className = codeCls;
+          detailPre.textContent = c.detail;
+          detailBox.append(detailLabel, detailPre);
+        }
+
+        if (hasOutputSnippet) {
+          const outLabel = document.createElement("div");
+          outLabel.className = subLabelCls;
+          outLabel.textContent = isErr ? "錯誤輸出" : "結果預覽";
+          const outPre = document.createElement("pre");
+          outPre.className = isErr ? `${codeCls} is-err` : codeCls;
+          outPre.textContent = c.outputSnippet;
+          detailBox.append(outLabel, outPre);
+        }
+
+        container.appendChild(detailBox);
+      }
+
+      listEl.appendChild(container);
     }
 
+    if (openRecentDetails) {
+      for (const k of [...openRecentDetails]) {
+        if (!activeIds.has(k)) openRecentDetails.delete(k);
+      }
+    }
+
+    card.appendChild(listEl);
     section.appendChild(card);
     return section;
   }
