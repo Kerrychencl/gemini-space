@@ -199,7 +199,7 @@ export const AGY_BUILTIN_DECLARATIONS: readonly AgyFunctionDeclaration[] = [
         toolSummary: {
           type: "STRING",
           description:
-            "Brief 2-5 word noun phrase describing the command task. Capitalize like a sentence. Some examples: 'Git status check', 'Unit test execution', 'Package build', 'Dev server startup'.",
+            "簡短的繁體中文白話摘要（約 4–16 字），說明此指令要做什麼，顯示在控制台最近動態。避免英文術語或過長句子。範例：「檢查 Git 狀態」、「執行單元測試」、「比對錄影清單」、「編譯專案程式」。",
         },
         Workspace: {
           type: "STRING",

@@ -113,7 +113,7 @@ export class ActivityStore {
        limit ?`,
     );
     this.listRecentMetaStmt = this.database.sqlite.prepare(
-      `select id, created_at, mcp_session_id, tool, args_json, duration_ms, is_error
+      `select id, created_at, mcp_session_id, tool, args_json, substr(output_preview, 1, 360) as output_snippet, duration_ms, is_error
        from mcp_activity_calls
        order by id desc
        limit ?`,
@@ -192,7 +192,7 @@ export class ActivityStore {
     }));
   }
 
-  listRecentCallMeta(limit = 8): Array<Omit<ActivityCallRecord, "outputPreview">> {
+  listRecentCallMeta(limit = 8): Array<Omit<ActivityCallRecord, "outputPreview"> & { outputSnippet: string }> {
     const safeLimit = Math.max(1, Math.min(limit, 500));
     const rows = this.listRecentMetaStmt.all(safeLimit) as Array<Record<string, unknown>>;
     return rows.map((r) => ({
@@ -201,6 +201,7 @@ export class ActivityStore {
       mcpSessionId: String(r.mcp_session_id),
       tool: String(r.tool),
       argsJson: String(r.args_json),
+      outputSnippet: String(r.output_snippet ?? ""),
       durationMs: Number(r.duration_ms),
       isError: Number(r.is_error) !== 0,
     }));

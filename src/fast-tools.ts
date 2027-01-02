@@ -53,6 +53,12 @@ const WORKSPACE_PROP = {
   description: "Optional named workspace key from config for this call (isolated from other sessions).",
 };
 
+const TOOL_SUMMARY_PROP = {
+  type: "string",
+  description:
+    "選填。簡短的繁體中文白話摘要（約 4–16 字），說明此操作目的以顯示在控制台最近動態，避免英文術語或過長句子（例如「批次搜尋設定檔」、「檢查型別與測試」）。",
+};
+
 const DEFINITIONS: RawFastDefinition[] = [
   {
     name: "batch_search",
@@ -63,6 +69,7 @@ const DEFINITIONS: RawFastDefinition[] = [
       properties: {
         cwd: CWD_PROP,
         Workspace: WORKSPACE_PROP,
+        toolSummary: TOOL_SUMMARY_PROP,
         queries: {
           type: "array",
           minItems: 1,
@@ -99,6 +106,7 @@ const DEFINITIONS: RawFastDefinition[] = [
       properties: {
         cwd: CWD_PROP,
         Workspace: WORKSPACE_PROP,
+        toolSummary: TOOL_SUMMARY_PROP,
         edits: {
           type: "array",
           minItems: 1,
@@ -145,6 +153,7 @@ const DEFINITIONS: RawFastDefinition[] = [
       properties: {
         cwd: CWD_PROP,
         Workspace: WORKSPACE_PROP,
+        toolSummary: TOOL_SUMMARY_PROP,
         outlines: { type: "array", maxItems: 40, items: { type: "string" } },
         symbols: { type: "array", maxItems: 30, items: { type: "string" } },
         slices: {
@@ -177,6 +186,7 @@ const DEFINITIONS: RawFastDefinition[] = [
       properties: {
         cwd: CWD_PROP,
         Workspace: WORKSPACE_PROP,
+        toolSummary: TOOL_SUMMARY_PROP,
         paths: { type: "array", minItems: 1, maxItems: 40, items: { type: "string" } },
         mode: { type: "string", enum: ["outline", "skeleton"] },
         maxChars: { type: "integer", minimum: 1000, maximum: 32768 },
@@ -192,6 +202,7 @@ const DEFINITIONS: RawFastDefinition[] = [
       properties: {
         cwd: CWD_PROP,
         Workspace: WORKSPACE_PROP,
+        toolSummary: TOOL_SUMMARY_PROP,
         commands: {
           type: "array",
           minItems: 1,
@@ -290,6 +301,7 @@ export async function executeFastTool(
 ): Promise<BridgeToolCallResult> {
   const args: Record<string, unknown> = { ...rawArgs };
   delete args.Workspace;
+  delete args.toolSummary;
 
   const isReadOnlyTool = name === "batch_search" || name === "read_slices" || name === "quick_outline" || name === "run_checks";
   const requestedCwd = typeof args.cwd === "string" && args.cwd.trim().length > 0 ? args.cwd.trim() : ctx.workspace;

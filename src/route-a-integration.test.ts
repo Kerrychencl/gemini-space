@@ -7,6 +7,7 @@ import test from "node:test";
 import { ActivityStore } from "./activity-store.js";
 import { DEFAULT_AGY_EXPOSED_TOOLS } from "./config-schema.js";
 import type { ServerConfig } from "./config.js";
+import { executeFastTool } from "./fast-tools.js";
 import { createServer } from "./server.js";
 
 const TINY_PNG = Buffer.from(
@@ -493,7 +494,7 @@ test("Route A regressions: locked allowedWriteGlobs anti-bypass, cfTunnel CSRF a
         toolSummary: "Deploy with token ghp_1234567890abcdefghijklmnopqrstuvwx",
         CommandLine: "echo ghp_1234567890abcdefghijklmnopqrstuvwx",
       },
-      outputText: "done",
+      outputText: "done ghp_1234567890abcdefghijklmnopqrstuvwx",
       durationMs: 1200,
       isError: false,
     });
@@ -529,6 +530,27 @@ test("Route A regressions: locked allowedWriteGlobs anti-bypass, cfTunnel CSRF a
       durationMs: 60,
       isError: false,
     });
+    testActivity.recordCall({
+      mcpSessionId: "sess-recent-1",
+      tool: "execute",
+      args: {
+        code: "const a = await tools.read_file({ Path: '/workspace/demo/src/a.ts' });\nconst b = await tools.batch_search({ queries: [] });\nreturn { a, b };",
+      },
+      outputText: "{\"ok\":true}",
+      durationMs: 95,
+      isError: false,
+    });
+    testActivity.recordCall({
+      mcpSessionId: "sess-recent-1",
+      tool: "execute",
+      args: {
+        toolSummary: "批次讀取並比對設定檔",
+        code: "const cfg = await tools.read_file({ Path: '/workspace/demo/config.json' });\nreturn cfg;",
+      },
+      outputText: "{\"ok\":true}",
+      durationMs: 80,
+      isError: false,
+    });
   } finally {
     testActivity.close();
   }
@@ -538,12 +560,25 @@ test("Route A regressions: locked allowedWriteGlobs anti-bypass, cfTunnel CSRF a
   });
   assert.equal(recentRes.status, 200);
   const recentJson = (await recentRes.json()) as {
-    recentCalls: Array<{ tool: string; label: string; summary: string; durationMs: number; isError: boolean }>;
+    recentCalls: Array<{
+      tool: string;
+      label: string;
+      summary: string;
+      detail?: string;
+      outputSnippet?: string;
+      durationMs: number;
+      isError: boolean;
+    }>;
   };
-  assert.ok(recentJson.recentCalls.length >= 6);
+  assert.ok(recentJson.recentCalls.length >= 8);
   const byTool = new Map(recentJson.recentCalls.map((c) => [c.tool, c]));
-  assert.equal(byTool.get("run_command")?.label, "執行指令");
-  assert.ok(!byTool.get("run_command")!.summary.includes("ghp_1234567890"), "recentCalls summary must redact secrets");
+  const runCmdCall = byTool.get("run_command");
+  assert.equal(runCmdCall?.label, "執行指令");
+  assert.ok(runCmdCall?.summary && !runCmdCall.summary.includes("ghp_1234567890"), "recentCalls summary must redact secrets");
+  assert.ok(runCmdCall?.detail && runCmdCall.detail.includes("echo"), "run_command recentCall must include CommandLine detail");
+  assert.ok(!runCmdCall!.detail!.includes("ghp_1234567890"), "recentCalls detail must redact secrets");
+  assert.ok(runCmdCall?.outputSnippet && runCmdCall.outputSnippet.includes("done"), "run_command recentCall must include outputSnippet");
+  assert.ok(!runCmdCall!.outputSnippet!.includes("ghp_1234567890"), "recentCalls outputSnippet must redact secrets");
   assert.equal(byTool.get("read_file")?.label, "讀取檔案");
   assert.equal(byTool.get("read_file")?.summary, "src/app.ts");
   assert.equal(byTool.get("manage_plan")?.label, "更新計畫");
@@ -554,6 +589,22 @@ test("Route A regressions: locked allowedWriteGlobs anti-bypass, cfTunnel CSRF a
   assert.equal(byTool.get("apply_edits")?.summary, "src/foo.ts");
   assert.equal(byTool.get("write_file")?.label, "寫入檔案");
   assert.equal(byTool.get("write_file")?.summary, "src/huge.ts");
+
+  const execCalls = recentJson.recentCalls.filter((c) => c.tool === "execute");
+  assert.equal(execCalls.length, 2, "should include both execute calls");
+  const execWithSummary = execCalls.find((c) => c.summary === "批次讀取並比對設定檔");
+  assert.ok(execWithSummary, "execute call with toolSummary should prefer toolSummary");
+  assert.equal(execWithSummary?.label, "批次腳本");
+  assert.ok(execWithSummary?.detail?.includes("config.json"), "execute call with toolSummary should include code detail");
+  const execWithoutSummary = execCalls.find((c) => c !== execWithSummary);
+  assert.ok(execWithoutSummary, "execute call without toolSummary should exist");
+  assert.equal(execWithoutSummary?.label, "批次腳本");
+  assert.ok(execWithoutSummary!.summary.length > 0, "execute summary must not be empty");
+  assert.ok(
+    execWithoutSummary!.summary.includes("讀取檔案") && execWithoutSummary!.summary.includes("搜尋程式碼"),
+    `execute fallback summary should identify Chinese tool labels, got: ${execWithoutSummary!.summary}`,
+  );
+  assert.ok(execWithoutSummary?.detail?.includes("tools.read_file"), "execute call without toolSummary should include code detail");
 
   // Extension Bearer token must pass auth + CSRF when invoking POST /web/api/tasks/kill
   const killRes = await fetch(`${baseUrl}/web/api/tasks/kill`, {
@@ -567,4 +618,175 @@ test("Route A regressions: locked allowedWriteGlobs anti-bypass, cfTunnel CSRF a
   assert.equal(killRes.status, 404, "extension bearer token should reach kill handler (404 for unknown task, not 401/403)");
   const killJson = (await killRes.json()) as { ok: boolean };
   assert.equal(killJson.ok, false);
+});
+
+test("Route A regressions: toolSummary stripping in fast tools, single-pass truncated JSON decoding, and non-duplicated unmapped summaries", async (t) => {
+  const rootDir = mkdtempSync(join(tmpdir(), "devspace-route-a-recent-"));
+  const ownerToken = "reg-owner-pass-002";
+  const cfg = makeTestConfig(rootDir, 0, ownerToken);
+  const running = await createServer(cfg);
+  const httpServer = running.app.listen(0, "127.0.0.1");
+  await new Promise<void>((resolveReady) => httpServer.once("listening", resolveReady));
+  const addr = httpServer.address() as AddressInfo;
+  const baseUrl = `http://127.0.0.1:${addr.port}`;
+
+  t.after(async () => {
+    httpServer.closeAllConnections?.();
+    await new Promise<void>((resolveClose) => httpServer.close(() => resolveClose()));
+    await running.close();
+    rmSync(rootDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+  });
+
+  // 1. executeFastTool strips toolSummary cleanly before vendored schema validation
+  const sampleFile = join(cfg.agy.workspace, "sample.txt");
+  writeFileSync(sampleFile, "hello from fast tool test\n", "utf8");
+  const fastRes = await executeFastTool(
+    "batch_search",
+    {
+      toolSummary: "搜尋關鍵字",
+      queries: [{ type: "text", pattern: "hello" }],
+    },
+    {
+      mcpSessionId: "sess-fast-strip-1",
+      workspace: cfg.agy.workspace,
+      holdMs: 5_000,
+      withFileWriteLock: async (_filePath, fn) => fn(),
+    },
+  );
+  assert.notEqual(fastRes.isError, true, "batch_search with toolSummary must not fail schema validation");
+  const fastText = fastRes.content.map((c) => (c.type === "text" ? c.text : "")).join("\n");
+  assert.match(fastText, /hello from fast tool test/);
+
+  // 2. Record truncated & unmapped calls in a clean DB (6 calls <= listRecentCallMeta(8))
+  const testActivity = new ActivityStore(cfg.stateDir);
+  try {
+    const longExecuteCode = [
+      "// 檢查 ghp_1234567890abcdefghijklmnopqrstuvwx",
+      'const doc = await tools.read_file({ Path: "D:\\Tempwork\\notes.txt" });',
+      `const pad = "${"a".repeat(9_000)}";`,
+      "return { doc, pad };",
+    ].join("\n");
+    testActivity.recordCall({
+      mcpSessionId: "sess-reg-2",
+      tool: "execute",
+      args: { code: longExecuteCode },
+      outputText: "{\"ok\":true}",
+      durationMs: 90,
+      isError: false,
+    });
+    testActivity.recordCall({
+      mcpSessionId: "sess-reg-2",
+      tool: "write_file",
+      args: {
+        Path: "D:\\Tempwork\\new_notes.ts",
+        Content: "x".repeat(9_000),
+      },
+      outputText: "ok",
+      durationMs: 45,
+      isError: false,
+    });
+    testActivity.recordCall({
+      mcpSessionId: "sess-reg-2",
+      tool: "run_command",
+      args: {
+        CommandLine: `echo start_win_path D:\\Tempwork\\notes.txt && echo ${"z".repeat(9_000)}`,
+      },
+      outputText: "ok",
+      durationMs: 120,
+      isError: false,
+    });
+    testActivity.recordCall({
+      mcpSessionId: "sess-reg-2",
+      tool: "poll_execution",
+      args: { execution_id: "exec-1234567890ab" },
+      outputText: "running",
+      durationMs: 10,
+      isError: false,
+    });
+    testActivity.recordCall({
+      mcpSessionId: "sess-reg-2",
+      tool: "hub_call",
+      args: { server: "docs", tool: "search" },
+      outputText: "results",
+      durationMs: 25,
+      isError: false,
+    });
+    testActivity.recordCall({
+      mcpSessionId: "sess-reg-2",
+      tool: "oauth_revoke_all",
+      args: {},
+      outputText: "revoked",
+      durationMs: 5,
+      isError: false,
+    });
+  } finally {
+    testActivity.close();
+  }
+
+  const cookie = await loginWebSession(baseUrl, ownerToken);
+  const mintRes = await fetch(`${baseUrl}/web/api/extension-token`, {
+    method: "POST",
+    headers: { Cookie: cookie, Origin: baseUrl, Accept: "application/json" },
+  });
+  assert.equal(mintRes.status, 200);
+  const { token } = (await mintRes.json()) as { ok: boolean; token: string };
+
+  const stateRes = await fetch(`${baseUrl}/web/api/ext/state`, {
+    headers: { Authorization: `Bearer ${token}` },
+  });
+  assert.equal(stateRes.status, 200);
+  const stateJson = (await stateRes.json()) as {
+    recentCalls: Array<{
+      tool: string;
+      label: string;
+      summary: string;
+      detail?: string;
+      outputSnippet?: string;
+      durationMs: number;
+      isError: boolean;
+    }>;
+  };
+  const byTool = new Map(stateJson.recentCalls.map((c) => [c.tool, c]));
+
+  // Truncated >8000-char execute: Chinese summary, intact Windows path in detail, redacted secret
+  const execCall = byTool.get("execute");
+  assert.ok(execCall, "truncated execute call should be present");
+  assert.equal(execCall.label, "批次腳本");
+  assert.ok(execCall.summary.length > 0 && /[\u4e00-\u9fff]/.test(execCall.summary), `expected non-empty Chinese summary, got: ${execCall.summary}`);
+  assert.ok(execCall.detail?.includes("D:\\Tempwork\\notes.txt"), `expected intact Windows path in execute detail, got: ${execCall.detail}`);
+  assert.ok(!execCall.summary.includes("ghp_1234567890"), "execute summary must redact secrets");
+  assert.ok(!execCall.detail!.includes("ghp_1234567890"), "execute detail must redact secrets");
+
+  // Truncated >8000-char write_file: intact full Windows path in detail (no \n -> space corruption)
+  const writeCall = byTool.get("write_file");
+  assert.ok(writeCall, "truncated write_file call should be present");
+  assert.equal(writeCall.label, "寫入檔案");
+  assert.equal(writeCall.summary, "Tempwork/new_notes.ts");
+  assert.equal(writeCall.detail, "D:\\Tempwork\\new_notes.ts");
+
+  // Truncated >8000-char run_command (cut off mid-CommandLine): keeps both summary and detail
+  const runCmdCall = byTool.get("run_command");
+  assert.ok(runCmdCall, "truncated run_command call should be present");
+  assert.equal(runCmdCall.label, "執行指令");
+  assert.ok(runCmdCall.summary.includes("echo start_win_path D:\\Tempwork\\notes.txt"), `expected run_command summary prefix, got: ${runCmdCall.summary}`);
+  assert.ok(runCmdCall.detail?.includes("echo start_win_path D:\\Tempwork\\notes.txt"), `expected run_command detail prefix, got: ${runCmdCall.detail}`);
+
+  // Unmapped tools must not duplicate their label in summary
+  const pollCall = byTool.get("poll_execution");
+  assert.ok(pollCall, "poll_execution call should be present");
+  assert.equal(pollCall.label, "查詢批次腳本");
+  assert.equal(pollCall.summary, "exec-1234567");
+  assert.notEqual(pollCall.summary, pollCall.label);
+
+  const hubCall = byTool.get("hub_call");
+  assert.ok(hubCall, "hub_call should be present");
+  assert.equal(hubCall.label, "呼叫外部工具");
+  assert.equal(hubCall.summary, "docs / search");
+  assert.notEqual(hubCall.summary, hubCall.label);
+
+  const revokeCall = byTool.get("oauth_revoke_all");
+  assert.ok(revokeCall, "oauth_revoke_all call should be present");
+  assert.equal(revokeCall.label, "全部工作階段吊銷");
+  assert.equal(revokeCall.summary, "");
+  assert.notEqual(revokeCall.summary, revokeCall.label);
 });

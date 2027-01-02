@@ -167,6 +167,7 @@ export function buildServerInstructions(
     "For multi-step tasks, use manage_plan (Action: 'set' | 'get' | 'clear') to track your goal, step statuses, and key findings in real time on the owner's /web/ dashboard.",
     "When you need the owner to choose between approaches or confirm a decision, use ask_user_choice to show an interactive clickable choice card on /web/ and the Gemini Web extension (holds up to 45s).",
     "Use local_memory (Action: 'read' | 'append' | 'replace' | 'list' | 'delete') to store and recall concise cross-conversation project notes.",
+    "When filling in toolSummary, manage_plan (Goal and step titles), and ask_user_choice (Title and options), prefer short plain Traditional Chinese (avoiding stiff English jargon and raw code symbol names) so the owner can understand current progress at a glance on the dashboard.",
   ];
 
   if (options.browserEnabled) {

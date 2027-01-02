@@ -784,6 +784,7 @@ export function renderDashboardHtml(data: DashboardRenderData): string {
     }
     @media (prefers-reduced-motion: reduce) {
       .progress-fill.indeterminate { animation: none; left: 0; width: 100%; opacity: 0.45; }
+      .recent-chevron { transition: none; }
     }
     .task-tail {
       margin: 4px 0 6px;
@@ -805,16 +806,68 @@ export function renderDashboardHtml(data: DashboardRenderData): string {
       user-select: none;
     }
     .task-details .code-box { margin-top: 6px; margin-bottom: 0; }
-    .recent-row {
+    .recent-stats {
+      font-size: var(--fs-xs);
+      color: var(--ink-muted);
+      font-variant-numeric: tabular-nums;
+      padding: 6px 10px;
+      border-radius: var(--r-control);
+      background: var(--surface-subtle);
+      margin-bottom: 10px;
+      line-height: 1.4;
+    }
+    .recent-stat-err {
+      color: var(--danger);
+      font-weight: 600;
+    }
+    .recent-list {
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+    .recent-item {
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      background: var(--surface);
+      transition: border-color 120ms ease, background-color 120ms ease;
+    }
+    .recent-item.is-err {
+      background: var(--danger-bg);
+      background: color-mix(in srgb, var(--danger-bg) 55%, var(--surface));
+      border-color: var(--danger);
+      border-color: color-mix(in srgb, var(--danger) 40%, var(--border));
+    }
+    details.recent-item:hover {
+      border-color: var(--border-strong);
+    }
+    details.recent-item.is-err:hover {
+      border-color: var(--danger);
+    }
+    .recent-trigger {
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+      padding: 9px 12px;
+    }
+    details.recent-item > summary.recent-trigger {
+      list-style: none;
+      cursor: pointer;
+      user-select: none;
+    }
+    details.recent-item > summary.recent-trigger::-webkit-details-marker {
+      display: none;
+    }
+    details.recent-item > summary.recent-trigger:focus-visible {
+      outline: 2px solid var(--accent);
+      outline-offset: -2px;
+      border-radius: 8px;
+    }
+    .recent-top {
       display: flex;
       align-items: center;
       gap: 8px;
-      padding: 6px 0;
-      border-top: 1px solid var(--border);
-      font-size: var(--fs-sm);
+      min-width: 0;
     }
-    .recent-row:first-child { border-top: 0; padding-top: 0; }
-    .recent-row:last-child { padding-bottom: 0; }
     .recent-dot {
       width: 7px;
       height: 7px;
@@ -823,20 +876,76 @@ export function renderDashboardHtml(data: DashboardRenderData): string {
       background: var(--ok);
     }
     .recent-dot.err { background: var(--danger); }
-    .recent-label { font-weight: 600; flex-shrink: 0; }
-    .recent-summary {
-      color: var(--ink-muted);
-      font-size: var(--fs-xs);
-      overflow: hidden;
-      text-overflow: ellipsis;
-      white-space: nowrap;
-      flex: 1;
-      min-width: 0;
+    .recent-label {
+      font-weight: 600;
+      font-size: var(--fs-sm);
+      color: var(--ink);
+      flex-shrink: 0;
     }
     .recent-meta {
+      margin-left: auto;
       color: var(--ink-muted);
       font-size: var(--fs-xs);
+      font-variant-numeric: tabular-nums;
+      white-space: nowrap;
       flex-shrink: 0;
+    }
+    .recent-chevron {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      width: 14px;
+      height: 14px;
+      font-size: 11px;
+      line-height: 1;
+      color: var(--ink-muted);
+      flex-shrink: 0;
+      transition: transform 140ms ease, color 120ms ease;
+    }
+    details.recent-item[open] > summary .recent-chevron {
+      transform: rotate(90deg);
+      color: var(--ink);
+    }
+    .recent-summary {
+      display: -webkit-box;
+      -webkit-line-clamp: 3;
+      -webkit-box-orient: vertical;
+      overflow: hidden;
+      word-break: break-word;
+      color: var(--ink-muted);
+      font-size: var(--fs-xs);
+      line-height: 1.45;
+    }
+    details.recent-item[open] > summary .recent-summary {
+      display: block;
+      -webkit-line-clamp: unset;
+      overflow: visible;
+      color: var(--ink);
+    }
+    .recent-detail {
+      padding: 8px 12px 10px;
+      border-top: 1px solid var(--border);
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+    }
+    .recent-item.is-err .recent-detail {
+      border-top-color: color-mix(in srgb, var(--danger) 28%, var(--border));
+    }
+    .recent-sub-label {
+      font-size: var(--fs-xs);
+      font-weight: 600;
+      color: var(--ink-muted);
+    }
+    .recent-detail .code-box.recent-code {
+      margin: 0;
+    }
+    .recent-code.is-err {
+      background: var(--danger-bg);
+      border: 1px solid var(--danger);
+      border-color: color-mix(in srgb, var(--danger) 40%, var(--border));
+      border-left: 3px solid var(--danger);
+      color: var(--danger);
     }
     .plan-step { display: flex; align-items: baseline; gap: 8px; font-size: var(--fs-sm); }
     .step-tag {
@@ -1749,6 +1858,8 @@ export function renderDashboardHtml(data: DashboardRenderData): string {
       };
 
       const openTaskDetails = new Set();
+      const openRecentDetails = new Set();
+      let lastRecentKey = "";
 
       const renderTasks = (tasks) => {
         const list = Array.isArray(tasks) ? tasks : [];
@@ -1828,22 +1939,115 @@ export function renderDashboardHtml(data: DashboardRenderData): string {
         updateDeskSummary();
         if (recentActivityPanel) recentActivityPanel.hidden = list.length === 0;
         if (!liveRecent) return;
-        liveRecent.replaceChildren();
         if (list.length === 0) {
-          liveRecent.appendChild(el("p", "empty", "尚無近期動態。"));
+          lastRecentKey = "";
+          openRecentDetails.clear();
+          liveRecent.replaceChildren(el("p", "empty", "尚無近期動態。"));
           return;
         }
-        for (const c of list) {
-          const row = el("div", "recent-row");
-          row.appendChild(el("span", c.isError ? "recent-dot err" : "recent-dot"));
-          row.appendChild(el("span", "recent-label", c.label || c.tool || "工具"));
-          const sumEl = el("span", "recent-summary", c.summary || "");
-          if (c.summary) sumEl.title = c.summary;
-          row.appendChild(sumEl);
-          const metaParts = [formatDuration(c.durationMs), formatRelativeTime(c.createdAt)].filter(Boolean);
-          row.appendChild(el("span", "recent-meta", metaParts.join(" · ")));
-          liveRecent.appendChild(row);
+        const nextKey = JSON.stringify(list);
+        if (nextKey === lastRecentKey && liveRecent.children.length > 0) {
+          liveRecent.querySelectorAll(".recent-meta[data-created-at]").forEach((metaNode) => {
+            const nextText = [
+              formatDuration(metaNode.dataset.durationMs),
+              formatRelativeTime(metaNode.dataset.createdAt),
+            ]
+              .filter(Boolean)
+              .join(" · ");
+            if (metaNode.textContent !== nextText) metaNode.textContent = nextText;
+          });
+          return;
         }
+        lastRecentKey = nextKey;
+        liveRecent.replaceChildren();
+
+        const total = list.length;
+        let errors = 0;
+        let durationSum = 0;
+        let durationCount = 0;
+        for (const c of list) {
+          if (c && c.isError) errors += 1;
+          const ms = Number(c && c.durationMs);
+          if (Number.isFinite(ms) && ms >= 0) {
+            durationSum += ms;
+            durationCount += 1;
+          }
+        }
+        const ok = total - errors;
+        const avgMs = durationCount > 0 ? durationSum / durationCount : 0;
+
+        const statsBar = el("div", "recent-stats");
+        statsBar.appendChild(document.createTextNode("近 " + total + " 次 · 成功 " + ok + " · "));
+        statsBar.appendChild(el("span", errors > 0 ? "recent-stat-err" : "", "失敗 " + errors));
+        statsBar.appendChild(document.createTextNode(" · 均 " + (formatDuration(avgMs) || "0ms")));
+        liveRecent.appendChild(statsBar);
+
+        const listEl = el("div", "recent-list");
+        const activeIds = new Set();
+
+        for (const c of list) {
+          const itemKey = String(c.id);
+          const isErr = Boolean(c.isError);
+          const hasDetailText = typeof c.detail === "string" && c.detail.trim().length > 0;
+          const hasOutputSnippet = typeof c.outputSnippet === "string" && c.outputSnippet.trim().length > 0;
+          const expandable = hasDetailText || hasOutputSnippet;
+          if (expandable) activeIds.add(itemKey);
+
+          const container = el(expandable ? "details" : "div", isErr ? "recent-item is-err" : "recent-item");
+          if (expandable) {
+            if (openRecentDetails.has(itemKey)) container.open = true;
+            container.addEventListener("toggle", () => {
+              if (container.open) openRecentDetails.add(itemKey);
+              else openRecentDetails.delete(itemKey);
+            });
+          }
+
+          const trigger = el(expandable ? "summary" : "div", "recent-trigger");
+          const topRow = el("span", "recent-top");
+          topRow.appendChild(el("span", isErr ? "recent-dot err" : "recent-dot"));
+          const labelText = c.label || c.tool || "工具";
+          topRow.appendChild(el("span", "recent-label", labelText));
+          const metaParts = [formatDuration(c.durationMs), formatRelativeTime(c.createdAt)].filter(Boolean);
+          const metaEl = el("span", "recent-meta", metaParts.join(" · "));
+          metaEl.dataset.durationMs = String(c.durationMs ?? "");
+          metaEl.dataset.createdAt = String(c.createdAt ?? "");
+          topRow.appendChild(metaEl);
+          if (expandable) {
+            const chev = el("span", "recent-chevron", "▸");
+            chev.setAttribute("aria-hidden", "true");
+            topRow.appendChild(chev);
+          }
+
+          trigger.appendChild(topRow);
+          const summaryText = typeof c.summary === "string" ? c.summary.trim() : "";
+          if (summaryText.length > 0 && summaryText !== labelText) {
+            const sumEl = el("span", "recent-summary", summaryText);
+            sumEl.title = summaryText;
+            trigger.appendChild(sumEl);
+          }
+          container.appendChild(trigger);
+
+          if (expandable) {
+            const detailBox = el("div", "recent-detail");
+            if (hasDetailText) {
+              detailBox.appendChild(el("div", "recent-sub-label", "執行內容"));
+              detailBox.appendChild(el("pre", "code-box recent-code", c.detail));
+            }
+            if (hasOutputSnippet) {
+              detailBox.appendChild(el("div", "recent-sub-label", isErr ? "錯誤輸出" : "結果預覽"));
+              detailBox.appendChild(el("pre", isErr ? "code-box recent-code is-err" : "code-box recent-code", c.outputSnippet));
+            }
+            container.appendChild(detailBox);
+          }
+
+          listEl.appendChild(container);
+        }
+
+        for (const k of [...openRecentDetails]) {
+          if (!activeIds.has(k)) openRecentDetails.delete(k);
+        }
+
+        liveRecent.appendChild(listEl);
       };
 
       const renderApprovals = (items) => {

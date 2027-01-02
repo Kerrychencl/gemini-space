@@ -38,11 +38,20 @@ const SP_CLS = {
   taskTail: "task-tail",
   taskDetails: "task-details",
   codeBox: "code-box",
-  recentRow: "recent-row",
+  recentStats: "recent-stats",
+  recentStatErr: "recent-stat-err",
+  recentList: "recent-list",
+  recentItem: "recent-item",
+  recentTrigger: "recent-trigger",
+  recentTop: "recent-top",
   recentDot: "recent-dot",
   recentLabel: "recent-label",
   recentSummary: "recent-summary",
   recentMeta: "recent-meta",
+  recentChevron: "recent-chevron",
+  recentDetail: "recent-detail",
+  recentSubLabel: "recent-sub-label",
+  recentCode: "recent-code",
 };
 
 const headerRoot = document.getElementById("headerRoot");
@@ -55,6 +64,7 @@ let lastStateJson = "";
 let pollTimer = null;
 const choiceDrafts = createDraftStore();
 const openTaskDetails = new Set();
+const openRecentDetails = new Set();
 
 function handleActionSuccess() {
   actionError = null;
@@ -146,6 +156,8 @@ function renderMain(sharedOpts) {
     recentCalls.length === 0 &&
     previews.length === 0
   ) {
+    openTaskDetails.clear();
+    openRecentDetails.clear();
     const quiet = document.createElement("div");
     quiet.className = "quiet-empty";
     quiet.textContent = "目前無待處理項目或近期活動。";
@@ -179,6 +191,7 @@ function renderAll() {
     approvalTimePrefix: "剩餘 ",
     includeDimensions: true,
     openTaskDetails,
+    openRecentDetails,
     onSuccess: handleActionSuccess,
     onError: handleActionError,
   };
